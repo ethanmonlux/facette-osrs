@@ -31,5 +31,12 @@ jobs:
           distribution: temurin
           java-version: '11'
 
+      # Caches the Gradle wrapper distribution and dependencies, so one slow download can't fail
+      # the build. `basic` is the MIT-licensed provider built on actions/cache.
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6.5.0
+        with:
+          cache-provider: basic
+
       - name: Build and test
         run: ./gradlew --no-daemon clean build

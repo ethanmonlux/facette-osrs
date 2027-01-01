@@ -25,9 +25,11 @@
 package com.facette.telemetry;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.CopyOption;
 import java.nio.file.StandardOpenOption;
+import java.util.Arrays;
 import java.util.Iterator;
 import java.util.Objects;
 import java.util.stream.Stream;
@@ -36,7 +38,7 @@ import net.runelite.client.util.Filepath;
 /**
  * The plugin's own managed directory, reached only through RuneLite's {@link Filepath}. Every path
  * here is a single segment joined onto the directory RuneLite handed the plugin, so nothing written
- * through this store can land outside it.
+ * or read through this store can be outside it.
  */
 final class FilepathSnapshotStore implements SnapshotStore
 {
@@ -84,6 +86,27 @@ final class FilepathSnapshotStore implements SnapshotStore
 				temp.deleteIfExists();
 			}
 		};
+	}
+
+	@Override
+	public byte[] read(String fileName, int maxBytes) throws IOException
+	{
+		ByteBuffer buffer = ByteBuffer.allocate(maxBytes);
+		try (FileChannel channel = directory.joinSegment(fileName)
+			.openFileChannel(StandardOpenOption.READ))
+		{
+			while (buffer.hasRemaining() && channel.read(buffer) >= 0)
+			{
+				// Until the file ends or the limit is reached.
+			}
+		}
+		return Arrays.copyOf(buffer.array(), buffer.position());
+	}
+
+	@Override
+	public void deleteIfExists(String fileName) throws IOException
+	{
+		directory.joinSegment(fileName).deleteIfExists();
 	}
 
 	@Override

@@ -34,7 +34,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.LongSupplier;
 
 /**
- * The account observations schema 5 writes to {@code account-v5.json}: the bank, the Seed Vault,
+ * The account observations the plugin writes to {@code account-v5.json}: the bank, the Seed Vault,
  * per-quest state, diary tiers and Combat Achievement tiers. Holds no RuneLite types. Every
  * observation belongs to one character session and is discarded with it; nothing here outlives a
  * logout or survives a plugin restart.

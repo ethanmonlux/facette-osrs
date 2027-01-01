@@ -61,7 +61,11 @@ import net.runelite.api.events.ItemContainerChanged;
 import net.runelite.api.gameval.InventoryID;
 import net.runelite.api.gameval.VarbitID;
 import net.runelite.client.callback.ClientThread;
+import net.runelite.client.config.ConfigManager;
 import net.runelite.client.events.RuneScapeProfileChanged;
+import net.runelite.client.plugins.banktags.BankTagsService;
+import net.runelite.client.plugins.banktags.TagManager;
+import net.runelite.client.ui.overlay.OverlayManager;
 
 /**
  * Drives the real plugin, configured as it ships, against a mocked client and a temporary managed
@@ -147,6 +151,18 @@ public class FacetteTelemetryPluginAccountDocumentTest
 			{
 				directory.deleteStale(prefix, suffix, cutoffMillis);
 			}
+
+			@Override
+			public byte[] read(String fileName, int maxBytes) throws IOException
+			{
+				return directory.read(fileName, maxBytes);
+			}
+
+			@Override
+			public void deleteIfExists(String fileName) throws IOException
+			{
+				directory.deleteIfExists(fileName);
+			}
 		};
 
 		when(client.getGameState()).thenReturn(GameState.LOGGED_IN);
@@ -181,6 +197,11 @@ public class FacetteTelemetryPluginAccountDocumentTest
 			() -> "session-" + sessions.incrementAndGet());
 		plugin.client = client;
 		plugin.clientThread = clientThread;
+		plugin.overlayManager = mock(OverlayManager.class);
+		plugin.bankTags = mock(BankTagsService.class);
+		plugin.tagManager = mock(TagManager.class);
+		plugin.config = mock(FacetteCompanionConfig.class);
+		plugin.configManager = mock(ConfigManager.class);
 	}
 
 	private void start()
@@ -223,6 +244,7 @@ public class FacetteTelemetryPluginAccountDocumentTest
 	private void gameState(GameState state)
 	{
 		when(client.getGameState()).thenReturn(state);
+		elapsed += 1_000_000_000L;
 		GameStateChanged changed = new GameStateChanged();
 		changed.setGameState(state);
 		plugin.onGameStateChanged(changed);
@@ -317,6 +339,7 @@ public class FacetteTelemetryPluginAccountDocumentTest
 		assertTrue(accountV5().contains("995"));
 
 		when(client.getGameState()).thenReturn(GameState.LOGIN_SCREEN);
+		elapsed += 1_000_000_000L;
 		GameStateChanged loggedOut = new GameStateChanged();
 		loggedOut.setGameState(GameState.LOGIN_SCREEN);
 		plugin.onGameStateChanged(loggedOut);
@@ -476,7 +499,7 @@ public class FacetteTelemetryPluginAccountDocumentTest
 		assertTrue(v5.contains("\"loggedIn\":true"));
 		assertTrue("every heartbeat still publishes", v5.contains("\"seq\":3,"));
 		assertTrue(v5.endsWith("\"accountData\":null}"));
-		assertTrue(read(managedDirectory.resolve("state-v3.json")).contains("\"seq\":3,"));
+		assertTrue(read(managedDirectory.resolve("state-v5.json")).contains("\"seq\":3,"));
 
 		accountStoreBroken = false;
 		elapsed += 3_000_000_000L;

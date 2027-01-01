@@ -115,14 +115,14 @@ public class TelemetryAccountSchemaTest
 				TelemetrySchema5Test.allGroups(
 					TelemetryGroupObservation.current(TelemetrySchema5Test.SAMPLE_AT)), 3L)
 			.build();
-		assertTrue(ready.toJson(TelemetrySnapshot.SCHEMA_5).endsWith(
+		assertTrue(ready.toJson().endsWith(
 			",\"accountData\":{\"file\":\"account-v5.json\",\"revision\":3}}"));
 	}
 
 	@Test
 	public void anAccountRevisionIsReferencedOnlyByTheSessionItDescribes()
 	{
-		TelemetryState state = TelemetryStateSchema5Test.loggedInState(true);
+		TelemetryState state = TelemetryStateSchema5Test.loggedInState();
 		TelemetryStateSchema5Test.sample(state, TelemetryStateSchema5Test.emptyEquipment(),
 			TelemetryStateSchema5Test.emptyInventory());
 		String session = TelemetryStateSchema5Test.view(state).getCharacterSessionId();

@@ -25,7 +25,7 @@
 package com.facette.telemetry;
 
 /**
- * Whether one schema-3 fact group is carrying values in this snapshot.
+ * Whether one fact group is carrying values in this snapshot.
  *
  * The set is closed at two members on purpose. A reader needs to tell "the producer read this and
  * here it is" from "the producer could not read this", and nothing else about a group is knowable

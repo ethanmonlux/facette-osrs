@@ -26,14 +26,48 @@ file adds.
 ## Architecture
 
 The plugin reads RuneLite client state on the client thread and writes one local JSON snapshot,
-as schema-versioned files in its RuneLite-managed directory, plus a separately bounded account document. A separately installed reader picks the files up on its own. Nothing flows back: the plugin
-performs no gameplay input, accepts no commands, and makes no network requests.
+as `state-v5.json` in its RuneLite-managed directory, plus separately bounded files for the account, the character and what other plugins saved. A separately installed reader picks the files up on its own.
+
+It keeps one thing: a random ID for each character, in RuneLite's own per-character settings, which one
+setting turns off and deletes. `CharacterIds` is the only class that touches it.
+
+`MapArea` is the only class that reads where the player is. It gives back the map region and the floor,
+and the exact square never leaves it: not to a file, a log or another class.
+
+`GameRecords` lists the variables in which the game keeps its own kill counts, tasks and spellbook, and
+writes them down as they are.
+
+`DailyClaims` does the same for ten daily claims, one line for each.
+
+`LootTotals` adds up what dropped, by source, and keeps that inside a fixed size. It knows totals only.
+
+`FightTotals` follows the monsters the player hits until they die or go, and adds up the kills by NPC id. It
+has no special case for any monster: RuneLite's `NpcUtil` decides what is dying.
+
+`WeeklyTears` notes when the game's count in Tears of Guthix starts to go up, and forgets it at logout.
+
+`TimedEffects` reads which effects are on for the local player and works out when each ends. Every effect is
+one line in one table, so taking one out is taking out its line there and in [SCHEMA.md](SCHEMA.md).
+
+`BorrowedNotes` passes on what other RuneLite plugins saved in RuneLite's settings, and `NotesFile` writes it
+to `notes-v1.json`. The table at the top says which plugins and keys, and it takes nothing else. It only reads,
+and gives the lines no meaning: that is up to a reader.
+
+One thing can come back. It is on by default, and one setting turns it off: a small plan file that a
+program on the same PC writes, whose list the plugin shows in the open bank. `BankPlanFile` decides whether
+a file counts, `BankWork` works out what is left to do, and `BankList` shows that through one tag in RuneLite's
+Bank Tags, gives the player's own tag tab back afterwards, and tells the overlays what to write. They know the
+plan only through `BankPlanSource`, so it can come from somewhere else without changing the rest. Nothing is
+ever saved in Bank Tags' settings: `BankList` keeps the name of the player's tab in the plugin's own.
+
+The plugin still never acts in the game: it performs no gameplay input, adds no menu entry, and makes no
+network requests. Nothing in a plan can start anything but showing that list.
 
 Keep contributions inside that shape.
 
 ## Changing the exported schema
 
-Each schema contains only the fields documented in [SCHEMA.md](SCHEMA.md). A future schema may add
+Each file contains only the fields documented in [SCHEMA.md](SCHEMA.md). A future schema may add
 fields after separate review, but contributors must not add them opportunistically.
 
 Open an issue before writing the code. A schema change needs:
@@ -77,3 +111,6 @@ Before attaching a snapshot, read it and decide whether you are comfortable shar
 state it contains. No file includes account identity or credentials, but each includes the
 gameplay fields documented in [SCHEMA.md](SCHEMA.md), and `account-v5.json` includes your bank and
 Seed Vault contents when you have opened them, your quest states, and your diary and Combat Achievement tier completion.
+`character-v5.json` includes your Slayer rewards and block lists, your rune pouch, what dropped for you, your active potions and spells, whether you are a member, the general area you
+were in, the rest of what [SCHEMA.md](SCHEMA.md) lists for it, and your character's random ID, which is the same in every file you share from that character.
+`notes-v1.json` includes what other plugins saved, with every name and note you typed in Inventory Setups.

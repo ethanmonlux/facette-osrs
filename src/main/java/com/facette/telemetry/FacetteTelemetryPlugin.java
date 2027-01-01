@@ -24,12 +24,14 @@
  */
 package com.facette.telemetry;
 
+import com.google.inject.Provides;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
@@ -38,6 +40,7 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 import javax.inject.Inject;
@@ -59,36 +62,60 @@ import net.runelite.api.Player;
 import net.runelite.api.Prayer;
 import net.runelite.api.Quest;
 import net.runelite.api.QuestState;
+import net.runelite.api.ScriptID;
 import net.runelite.api.Skill;
 import net.runelite.api.StructComposition;
+import net.runelite.api.WorldType;
+import net.runelite.api.events.ClientTick;
 import net.runelite.api.events.GameStateChanged;
 import net.runelite.api.events.GameTick;
+import net.runelite.api.events.HitsplatApplied;
 import net.runelite.api.events.ItemContainerChanged;
+import net.runelite.api.events.NpcDespawned;
+import net.runelite.api.events.ScriptPreFired;
 import net.runelite.api.events.StatChanged;
+import net.runelite.api.events.WidgetClosed;
+import net.runelite.api.gameval.InterfaceID;
 import net.runelite.api.gameval.InventoryID;
 import net.runelite.api.gameval.ItemID;
 import net.runelite.api.gameval.VarPlayerID;
 import net.runelite.api.gameval.VarbitID;
 import net.runelite.client.callback.ClientThread;
+import net.runelite.client.config.ConfigManager;
 import net.runelite.client.eventbus.Subscribe;
+import net.runelite.client.events.ConfigChanged;
+import net.runelite.client.events.ExternalPluginsChanged;
+import net.runelite.client.events.PluginChanged;
 import net.runelite.client.events.RuneScapeProfileChanged;
+import net.runelite.client.events.ServerNpcLoot;
+import net.runelite.client.game.ItemStack;
+import net.runelite.client.game.NpcUtil;
 import net.runelite.client.plugins.Plugin;
+import net.runelite.client.plugins.PluginDependency;
 import net.runelite.client.plugins.PluginDescriptor;
+import net.runelite.client.plugins.PluginManager;
+import net.runelite.client.plugins.bank.BankSearch;
+import net.runelite.client.plugins.banktags.BankTagsPlugin;
+import net.runelite.client.plugins.banktags.BankTagsService;
+import net.runelite.client.plugins.banktags.TagManager;
+import net.runelite.client.ui.overlay.OverlayManager;
 
 /**
- * Exports a read-only view of the local player's live state to documented local JSON files. Nothing flows
- * back: no command channel, no menu action, no synthesized input, and no network request. This class
- * is the only part that touches RuneLite. Client state is sampled on the client thread, where those
- * reads are legal, and publication runs on a separate thread per run. Schema 3 accepts only an NPC
+ * Exports a read-only view of the local player's live state to documented local JSON files. It never
+ * acts in the game: no menu action, no synthesized input, and no network request. One thing can come
+ * back, under a setting that is on by default and that turns it off: a small plan file from a program
+ * on the same PC, whose list {@link BankList} shows in the open bank. For the export, this class is the only part
+ * that touches RuneLite. Client state is sampled on the client thread, where those
+ * reads are legal, and publication runs on a separate thread per run. The state document accepts only an NPC
  * target, so an interacted-with player is discarded here at the point of reading.
  *
  * Every per-tick read here is a plain accessor or a variable lookup. Nothing walks the widget tree,
  * opens an interface, or reads the chat, and the sampling cost of a tick does not grow with how much
  * the account has done. The one exception to "plain accessor" is per-quest state, which RuneLite
  * reads by running the game's own read-only quest-status script; those reads are bounded to a fixed
- * batch per tick, round-robin, and only for schema 5.
+ * batch per tick, round-robin.
  *
- * Schema 5 also records the bank and the Seed Vault when the game delivers them, which happens only
+ * It also records the bank and the Seed Vault when the game delivers them, which happens only
  * when the player opens them. The plugin never opens either.
  */
 @Slf4j
@@ -97,22 +124,35 @@ import net.runelite.client.plugins.PluginDescriptor;
 	// The Plugin Hub name. RuneLite derives the managed directory, plugin-data/facette-companion, from
 	// it, and every file the plugin writes is in that directory.
 	internalName = "facette-companion",
-	// Earlier versions wrote state-v3.json and state-v4.json to .runelite/facette. RuneLite moves
+	// The first versions wrote their state files to .runelite/facette. RuneLite moves
 	// that directory into the managed one the first time it is opened, if the managed one does not
 	// exist yet.
 	legacyDataDirectory = "facette",
-	description = "Exports your live game state, bank and Seed Vault when you open them, quest "
-		+ "states, and diary and Combat Achievement tier completion to documented local JSON files. "
-		+ "Facette is an optional reader. Read-only; no network requests.",
+	description = "Exports your live game state, bank and Seed Vault when you open them, "
+		+ "quest states, diary and Combat Achievement tiers, "
+		+ "what other plugins saved about your farming, bird houses, Miscellania, item charges, "
+		+ "best times, kill counts and loot, your Inventory Setups, "
+		+ "single diary and Combat Achievement tasks, the game's own kill counts, your spellbook, "
+		+ "which daily claims you've used today, "
+		+ "the game's stage number of each quest you're on, "
+		+ "Slayer points, unlocks, block lists and the "
+		+ "task's starting amount, rune pouch, your general area, "
+		+ "the monsters you fight and kill as totals, "
+		+ "when you last collected in Tears of Guthix, "
+		+ "what monsters and pickpockets "
+		+ "dropped for you as totals, your active potions and spells, poison and cannon, and a random "
+		+ "character ID to documented local JSON files, and can show a list in your bank. "
+		+ "Facette is an optional reader. Never acts in the game; no network requests.",
 	tags = {"facette", "companion", "second screen", "local file", "telemetry"}
 )
+@PluginDependency(BankTagsPlugin.class)
 public class FacetteTelemetryPlugin extends Plugin
 {
 	private static final long PUBLISH_INTERVAL_MILLIS = 250L;
 
 	private static final long HEARTBEAT_INTERVAL_MILLIS = 1_500L;
 
-	// Matched positionally to the slot names schema 3 declares. RuneLite's enumeration also carries
+	// Matched positionally to the slot names the state document declares. RuneLite's enumeration also carries
 	// the player model's arms, hair, and jaw, which never hold an item.
 	private static final EquipmentInventorySlot[] EXPORTED_EQUIPMENT_SLOTS = {
 		EquipmentInventorySlot.HEAD,
@@ -142,14 +182,19 @@ public class FacetteTelemetryPlugin extends Plugin
 	// reading rather than a level anyone has.
 	private static final int MIN_REAL_SKILL_LEVEL = 1;
 
-	// A schema-5 account document is written at most this often, and only after something changed.
+	// The account and character documents are each written at most this often, and only
+	// after something changed.
 	private static final long ACCOUNT_WRITE_INTERVAL_MILLIS = 2_000L;
+
+	// notes-v1.json can be 256 KB, and nothing in it is in a hurry.
+	private static final long NOTES_WRITE_INTERVAL_MILLIS = 10_000L;
 
 	// Account progress is read from this sampled tick of a character session on, so the login
 	// variable sync has arrived first.
 	private static final long PROGRESS_FIRST_TICK = 2L;
 
-	// Diary and Combat Achievement tiers are re-read every this many sampled ticks.
+	// Diary and Combat Achievement tiers and the Slayer rewards are re-read every this many sampled
+	// ticks.
 	private static final long PROGRESS_REFRESH_TICKS = 10L;
 
 	// Quests read per tick, round-robin. A full pass of today's catalogue takes about ten ticks.
@@ -201,9 +246,64 @@ public class FacetteTelemetryPlugin extends Plugin
 	};
 	private static final int COMBAT_ACHIEVEMENT_TIER_COMPLETED = 2;
 
-	// Whether this build reads and writes the schema-5 account document (account-v5.json): the bank
+	// One bit per unlock, 32 to a variable.
+	static final int[] SLAYER_UNLOCK_VARPS = {
+		VarPlayerID.SLAYER_REWARDS_UNLOCKS, VarPlayerID.SLAYER_REWARDS_UNLOCKS1,
+		VarPlayerID.SLAYER_REWARDS_UNLOCKS2,
+	};
+
+	// Each master's block slots, the diary slot last, in the order
+	// TelemetryCharacterState.BLOCKING_MASTER_IDS names the masters. Mortimer has two and no diary slot.
+	static final int[][] SLAYER_BLOCK_VARBITS = {
+		{VarbitID.SLAYER_BLOCKED_TURAEL_1, VarbitID.SLAYER_BLOCKED_TURAEL_2,
+			VarbitID.SLAYER_BLOCKED_TURAEL_3, VarbitID.SLAYER_BLOCKED_TURAEL_4,
+			VarbitID.SLAYER_BLOCKED_TURAEL_5, VarbitID.SLAYER_BLOCKED_TURAEL_6,
+			VarbitID.SLAYER_BLOCKED_TURAEL_DIARY},
+		{VarbitID.SLAYER_BLOCKED_MAZCHNA_1, VarbitID.SLAYER_BLOCKED_MAZCHNA_2,
+			VarbitID.SLAYER_BLOCKED_MAZCHNA_3, VarbitID.SLAYER_BLOCKED_MAZCHNA_4,
+			VarbitID.SLAYER_BLOCKED_MAZCHNA_5, VarbitID.SLAYER_BLOCKED_MAZCHNA_6,
+			VarbitID.SLAYER_BLOCKED_MAZCHNA_DIARY},
+		{VarbitID.SLAYER_BLOCKED_VANNAKA_1, VarbitID.SLAYER_BLOCKED_VANNAKA_2,
+			VarbitID.SLAYER_BLOCKED_VANNAKA_3, VarbitID.SLAYER_BLOCKED_VANNAKA_4,
+			VarbitID.SLAYER_BLOCKED_VANNAKA_5, VarbitID.SLAYER_BLOCKED_VANNAKA_6,
+			VarbitID.SLAYER_BLOCKED_VANNAKA_DIARY},
+		{VarbitID.SLAYER_BLOCKED_CHAELDAR_1, VarbitID.SLAYER_BLOCKED_CHAELDAR_2,
+			VarbitID.SLAYER_BLOCKED_CHAELDAR_3, VarbitID.SLAYER_BLOCKED_CHAELDAR_4,
+			VarbitID.SLAYER_BLOCKED_CHAELDAR_5, VarbitID.SLAYER_BLOCKED_CHAELDAR_6,
+			VarbitID.SLAYER_BLOCKED_CHAELDAR_DIARY},
+		{VarbitID.SLAYER_BLOCKED_DURADEL_1, VarbitID.SLAYER_BLOCKED_DURADEL_2,
+			VarbitID.SLAYER_BLOCKED_DURADEL_3, VarbitID.SLAYER_BLOCKED_DURADEL_4,
+			VarbitID.SLAYER_BLOCKED_DURADEL_5, VarbitID.SLAYER_BLOCKED_DURADEL_6,
+			VarbitID.SLAYER_BLOCKED_DURADEL_DIARY},
+		{VarbitID.SLAYER_BLOCKED_NIEVE_1, VarbitID.SLAYER_BLOCKED_NIEVE_2,
+			VarbitID.SLAYER_BLOCKED_NIEVE_3, VarbitID.SLAYER_BLOCKED_NIEVE_4,
+			VarbitID.SLAYER_BLOCKED_NIEVE_5, VarbitID.SLAYER_BLOCKED_NIEVE_6,
+			VarbitID.SLAYER_BLOCKED_NIEVE_DIARY},
+		{VarbitID.SLAYER_BLOCKED_KRYSTILIA_1, VarbitID.SLAYER_BLOCKED_KRYSTILIA_2,
+			VarbitID.SLAYER_BLOCKED_KRYSTILIA_3, VarbitID.SLAYER_BLOCKED_KRYSTILIA_4,
+			VarbitID.SLAYER_BLOCKED_KRYSTILIA_5, VarbitID.SLAYER_BLOCKED_KRYSTILIA_6,
+			VarbitID.SLAYER_BLOCKED_KRYSTILIA_DIARY},
+		{VarbitID.SLAYER_BLOCKED_KONAR_1, VarbitID.SLAYER_BLOCKED_KONAR_2,
+			VarbitID.SLAYER_BLOCKED_KONAR_3, VarbitID.SLAYER_BLOCKED_KONAR_4,
+			VarbitID.SLAYER_BLOCKED_KONAR_5, VarbitID.SLAYER_BLOCKED_KONAR_6,
+			VarbitID.SLAYER_BLOCKED_KONAR_DIARY},
+		{VarbitID.SLAYER_BLOCKED_MORTIMER_1, VarbitID.SLAYER_BLOCKED_MORTIMER_2},
+	};
+
+	static final int[] RUNE_POUCH_TYPE_VARBITS = {
+		VarbitID.RUNE_POUCH_TYPE_1, VarbitID.RUNE_POUCH_TYPE_2, VarbitID.RUNE_POUCH_TYPE_3,
+		VarbitID.RUNE_POUCH_TYPE_4, VarbitID.RUNE_POUCH_TYPE_5, VarbitID.RUNE_POUCH_TYPE_6,
+	};
+
+	static final int[] RUNE_POUCH_QUANTITY_VARBITS = {
+		VarbitID.RUNE_POUCH_QUANTITY_1, VarbitID.RUNE_POUCH_QUANTITY_2,
+		VarbitID.RUNE_POUCH_QUANTITY_3, VarbitID.RUNE_POUCH_QUANTITY_4,
+		VarbitID.RUNE_POUCH_QUANTITY_5, VarbitID.RUNE_POUCH_QUANTITY_6,
+	};
+
+	// Whether this build reads and writes the account document (account-v5.json): the bank
 	// and Seed Vault when the game delivers them, per-quest state, and diary and Combat Achievement
-	// tier completion. On. One switch, so the whole account document can be turned off in one place.
+	// tier completion. The character document (character-v5.json) goes with it. On. One switch, so both can be turned off in one place.
 	private static final boolean ACCOUNT_DOCUMENT = true;
 
 	@Inject
@@ -213,6 +313,34 @@ public class FacetteTelemetryPlugin extends Plugin
 	// startUp on the AWT thread, so startup work is handed here instead.
 	@Inject
 	ClientThread clientThread;
+
+	@Inject
+	OverlayManager overlayManager;
+
+	// RuneLite's own Bank Tags, which BankList shows its list through.
+	@Inject
+	BankTagsService bankTags;
+
+	@Inject
+	TagManager tagManager;
+
+	@Inject
+	BankSearch bankSearch;
+
+	@Inject
+	FacetteCompanionConfig config;
+
+	// RuneLite's own test for a monster that is dying.
+	@Inject
+	NpcUtil npcUtil;
+
+	// For the characters' random IDs, and for what BorrowedNotes reads.
+	@Inject
+	ConfigManager configManager;
+
+	// Only asked whether another plugin is there and on.
+	@Inject
+	PluginManager pluginManager;
 
 	private final LongSupplier wallClockMillis;
 
@@ -226,10 +354,7 @@ public class FacetteTelemetryPlugin extends Plugin
 	// resolved per run through RuneLite's Filepath.
 	private final Supplier<SnapshotStore> managedStores;
 
-	// Whether state-v5.json is written. Always outside tests.
-	private final boolean schema5;
-
-	// Whether the account document is read and written. ACCOUNT_DOCUMENT outside tests.
+	// Whether the account and character documents are read and written. ACCOUNT_DOCUMENT outside tests.
 	private final boolean accountDocument;
 
 	private final Supplier<String> characterSessionIds;
@@ -243,6 +368,11 @@ public class FacetteTelemetryPlugin extends Plugin
 
 	private volatile PublisherRunContext currentRun;
 
+	private volatile BorrowedNotes borrowedNotes;
+
+	private BankItemOverlay bankItemOverlay;
+	private BankLineOverlay bankLineOverlay;
+
 	public FacetteTelemetryPlugin()
 	{
 		this(
@@ -254,27 +384,18 @@ public class FacetteTelemetryPlugin extends Plugin
 			() -> UUID.randomUUID().toString());
 	}
 
-	/** Writes schemas 3 and 4 only, into the given directory: the lifecycle tests' configuration. */
-	FacetteTelemetryPlugin(LongSupplier wallClockMillis, LongSupplier elapsedNanos,
-		Supplier<String> instanceIds, Supplier<SnapshotStore> stores,
-		Supplier<ScheduledExecutorService> executors)
-	{
-		this(wallClockMillis, elapsedNanos, instanceIds, executors,
-			Objects.requireNonNull(stores, "stores"), () -> UUID.randomUUID().toString(), false, false);
-	}
-
-	/** Every file, with the account document as this build ships it: switched on. */
+	/** Every file, with the account and character documents as this build ships them: switched on. */
 	FacetteTelemetryPlugin(LongSupplier wallClockMillis, LongSupplier elapsedNanos,
 		Supplier<String> instanceIds, Supplier<ScheduledExecutorService> executors,
 		Supplier<SnapshotStore> managedStores, Supplier<String> characterSessionIds)
 	{
 		this(wallClockMillis, elapsedNanos, instanceIds, executors, managedStores,
-			characterSessionIds, true, ACCOUNT_DOCUMENT);
+			characterSessionIds, ACCOUNT_DOCUMENT);
 	}
 
 	private FacetteTelemetryPlugin(LongSupplier wallClockMillis, LongSupplier elapsedNanos,
 		Supplier<String> instanceIds, Supplier<ScheduledExecutorService> executors,
-		Supplier<SnapshotStore> managedStores, Supplier<String> characterSessionIds, boolean schema5,
+		Supplier<SnapshotStore> managedStores, Supplier<String> characterSessionIds,
 		boolean accountDocument)
 	{
 		this.wallClockMillis = Objects.requireNonNull(wallClockMillis, "wallClockMillis");
@@ -283,8 +404,13 @@ public class FacetteTelemetryPlugin extends Plugin
 		this.executors = Objects.requireNonNull(executors, "executors");
 		this.managedStores = managedStores;
 		this.characterSessionIds = Objects.requireNonNull(characterSessionIds, "characterSessionIds");
-		this.schema5 = schema5;
-		this.accountDocument = schema5 && accountDocument;
+		this.accountDocument = accountDocument;
+	}
+
+	@Provides
+	FacetteCompanionConfig provideConfig(ConfigManager configManager)
+	{
+		return configManager.getConfig(FacetteCompanionConfig.class);
 	}
 
 	@Override
@@ -294,21 +420,38 @@ public class FacetteTelemetryPlugin extends Plugin
 		// any game state. It only lets a reader notice a restart.
 		ManagedExport managedExport = new ManagedExport(
 			managedStores != null ? managedStores : this::openManagedDirectory, wallClockMillis,
-			schema5, accountDocument);
+			accountDocument);
 		SnapshotStore directory = managedExport.getStore();
+		TelemetryState state = new TelemetryState(instanceIds.get(), wallClockMillis, elapsedNanos,
+			QUEST_CATALOGUE.length, characterSessionIds);
 		PublisherRunContext run = PublisherRunContext.begin(
 			newestGeneration,
-			new TelemetryState(instanceIds.get(), wallClockMillis, elapsedNanos,
-				schema5, QUEST_CATALOGUE.length, characterSessionIds),
-			new TelemetrySnapshotWriter(directory, TelemetrySnapshot.SCHEMA, wallClockMillis),
-			new TelemetrySnapshotWriter(directory, TelemetrySnapshot.SCHEMA_4, wallClockMillis),
+			state,
 			managedExport);
 		if (accountDocument)
 		{
-			// The first account write of this run replaces whatever an earlier run left on disk.
+			// The first write of each in this run replaces whatever an earlier run left on disk.
 			run.getState().getAccount().replacePreviousDocument();
+			run.getState().getCharacter().replacePreviousDocument();
+		}
+		BankList bankList = new BankList(client, config::highlightBankPlan,
+			new BankPlanFile(directory, state.getInstanceId(), state::getCharacterSessionId,
+				wallClockMillis, elapsedNanos),
+			state::isBackpackTakenAsEmpty, elapsedNanos, bankTags, bankSearch, pluginManager,
+			configManager);
+		run.setBankList(bankList);
+		tagManager.registerTag(BankList.TAG, bankList::isToTake);
+		borrowedNotes = new BorrowedNotes(configManager, pluginManager);
+		if (accountDocument)
+		{
+			run.setNotesFile(new NotesFile(directory, state.getInstanceId(), wallClockMillis,
+				elapsedNanos));
 		}
 		currentRun = run;
+		bankItemOverlay = new BankItemOverlay(bankList);
+		bankLineOverlay = new BankLineOverlay(client, bankList);
+		overlayManager.add(bankItemOverlay);
+		overlayManager.add(bankLineOverlay);
 
 		clientThread.invoke(() -> initializeOnClientThread(run));
 	}
@@ -327,9 +470,18 @@ public class FacetteTelemetryPlugin extends Plugin
 
 		try
 		{
+			if (accountDocument)
+			{
+				// Switched off while the plugin was off, when nothing was listening.
+				if (!config.rememberCharacter())
+				{
+					new CharacterIds(configManager).forgetAll();
+				}
+				updateSettings(run);
+			}
 			// Seeding happens inside the sample, so a callback landing during a loading screen
 			// leaves it to the first live sample rather than skipping it.
-			sampleClientState(run.getState());
+			sampleClientState(run.getState(), false);
 			run.markInitialized();
 			startPublisher(run);
 		}
@@ -370,7 +522,8 @@ public class FacetteTelemetryPlugin extends Plugin
 			return;
 		}
 
-		log.debug("Facette Telemetry started; publishing to {}", run.getWriter().getTarget());
+		log.debug("Facette Telemetry started; publishing to {}",
+			run.getManagedExport().getStore().describe(ManagedExport.STATE_FILE_NAME));
 	}
 
 	@Override
@@ -385,6 +538,10 @@ public class FacetteTelemetryPlugin extends Plugin
 		// Retiring first makes a pending startup callback, and any tick already waiting on the
 		// publication lock, inert.
 		run.retire();
+		overlayManager.remove(bankItemOverlay);
+		overlayManager.remove(bankLineOverlay);
+		clientThread.invoke(run.getBankList()::stop);
+		tagManager.unregisterTag(BankList.TAG);
 
 		if (!run.hasPublisher())
 		{
@@ -441,6 +598,94 @@ public class FacetteTelemetryPlugin extends Plugin
 		}
 		run.getState().updateSession(
 			gameState.name(), gameState == GameState.LOGGED_IN, endsSession(gameState));
+		if (gameState != GameState.LOGGED_IN && gameState != GameState.LOADING)
+		{
+			// A world hop or a lost connection. The character session goes on, but ticks were missed.
+			run.getState().getCharacter().clearEffects();
+			run.getState().getCharacter().dropOpenFights();
+			run.getState().getCharacter().restartTears();
+		}
+		if (endsSession(gameState))
+		{
+			run.getBankList().clear();
+		}
+	}
+
+	/** The current run's list, for the tests. */
+	BankList bankList()
+	{
+		return currentRun.getBankList();
+	}
+
+	@Subscribe
+	public void onClientTick(ClientTick event)
+	{
+		PublisherRunContext run = liveRun();
+		if (run != null && run.isInitialized())
+		{
+			onBankList(run, BankList::tick);
+		}
+	}
+
+	/** The bank opens, or is about to be built. After Bank Tags, which opens the tab it remembers. */
+	@Subscribe(priority = -1)
+	public void onScriptPreFired(ScriptPreFired event)
+	{
+		PublisherRunContext run = liveRun();
+		if (run == null || !run.isInitialized())
+		{
+			return;
+		}
+		if (event.getScriptId() == ScriptID.BANKMAIN_INIT)
+		{
+			onBankList(run, BankList::bankOpened);
+			// Now rather than at the next turn, so the list is there as the bank appears.
+			run.runOnPublisher(() -> refreshPlan(run));
+		}
+		else if (event.getScriptId() == ScriptID.BANKMAIN_BUILD)
+		{
+			onBankList(run, BankList::bankBuilds);
+		}
+	}
+
+	/** The bank closes. Before Bank Tags, which forgets which tag was open. */
+	@Subscribe(priority = 1)
+	public void onWidgetClosed(WidgetClosed event)
+	{
+		PublisherRunContext run = liveRun();
+		if (run != null && run.isInitialized() && event.getGroupId() == InterfaceID.BANKMAIN
+			&& event.isUnload())
+		{
+			onBankList(run, BankList::bankCloses);
+		}
+	}
+
+	/**
+	 * The list is the one part that has the game do something, and RuneLite lets an error from an event stop
+	 * the game. So a fault here ends the list alone: logged once, and off until the plugin starts again.
+	 */
+	private void onBankList(PublisherRunContext run, Consumer<BankList> step)
+	{
+		BankList list = run.getBankList();
+		if (list.hasFailed())
+		{
+			return;
+		}
+		try
+		{
+			step.accept(list);
+		}
+		catch (ThreadDeath e)
+		{
+			throw e;
+		}
+		catch (RuntimeException | Error e)
+		{
+			log.error("The bank list failed and stays off until the plugin starts again", e);
+			list.fail();
+			// Later, outside whatever the game is in the middle of: the player's own tag tab comes back.
+			clientThread.invokeLater(list::stop);
+		}
 	}
 
 	@Subscribe
@@ -449,12 +694,125 @@ public class FacetteTelemetryPlugin extends Plugin
 		PublisherRunContext run = liveRun();
 		if (run != null && run.isInitialized())
 		{
-			sampleClientState(run.getState());
+			sampleClientState(run.getState(), true);
 			if (accountDocument)
 			{
+				readMembership(run.getState());
+				run.getState().getCharacter().observeFightTick(run.getState().getCharacterSessionId(),
+					npc -> npcUtil.isDying(npc), wallClockMillis.getAsLong());
 				readAccountProgress(run.getState());
+				readCharacterId(run.getState());
+				readBorrowedNotes(run);
 			}
 		}
+	}
+
+	/**
+	 * Every tick from the first. Only whether there is any membership left goes on, never how much. A 0
+	 * can mean a free account or not sent yet, and nothing seen so far tells those apart.
+	 */
+	private void readMembership(TelemetryState state)
+	{
+		String session = state.getCharacterSessionId();
+		Set<WorldType> world = client.getWorldType();
+		if (session == null || world == null || client.getGameState() != GameState.LOGGED_IN)
+		{
+			return;
+		}
+		state.getCharacter().observeMembership(session,
+			client.getVarpValue(VarPlayerID.ACCOUNT_CREDIT) > 0, world.contains(WorldType.MEMBERS),
+			wallClockMillis.getAsLong());
+	}
+
+	/**
+	 * Every tick, because RuneLite's profile for a character can arrive after its session starts. It is
+	 * one lookup in RuneLite's settings, and only a character without an ID gets one written.
+	 */
+	private void readCharacterId(TelemetryState state)
+	{
+		String session = state.getCharacterSessionId();
+		if (session != null && config.rememberCharacter())
+		{
+			state.getCharacter().observeCharacterId(session, new CharacterIds(configManager).current());
+		}
+	}
+
+	/** Every tick, for the same reason. What is due to be looked at, if anything, is up to the notes. */
+	private void readBorrowedNotes(PublisherRunContext run)
+	{
+		String session = run.getState().getCharacterSessionId();
+		if (session == null || !config.shareNotes())
+		{
+			borrowedNotes.stop();
+			return;
+		}
+		String notes = borrowedNotes.read(session, config.shareLoot());
+		if (notes != null)
+		{
+			run.getNotesFile().observe(session, notes);
+		}
+	}
+
+	/** Another plugin was switched on or off. Removing one sends this while it is still in the list. */
+	@Subscribe
+	public void onPluginChanged(PluginChanged event)
+	{
+		borrowedNotes.pluginsChanged();
+	}
+
+	/** Plugins were installed or removed, and the list is as it will stay. */
+	@Subscribe
+	public void onExternalPluginsChanged(ExternalPluginsChanged event)
+	{
+		borrowedNotes.pluginsChanged();
+	}
+
+	private void updateSettings(PublisherRunContext run)
+	{
+		run.getState().getCharacter().updateSettings(
+			config.highlightBankPlan(), config.rememberCharacter(), config.shareArea(),
+			config.shareLoot(), config.shareNotes());
+		if (!config.shareNotes())
+		{
+			run.getNotesFile().clear();
+		}
+	}
+
+	/**
+	 * One of the plugin's switches changed, or a setting of a plugin whose notes are passed on. Handled on the client thread, where the IDs are made, so a
+	 * tick that saw the switch still on cannot leave a new ID behind.
+	 */
+	@Subscribe
+	public void onConfigChanged(ConfigChanged event)
+	{
+		borrowedNotes.settingsChanged(event.getGroup(), event.getProfile());
+		// A setting with a profile is a character's own: the ID, never a switch.
+		if (!accountDocument || !FacetteCompanionConfig.GROUP.equals(event.getGroup())
+			|| event.getProfile() != null)
+		{
+			return;
+		}
+		// From the event rather than the setting, so off and straight on again still deletes them,
+		// and the loot totals too.
+		boolean off = "false".equals(event.getNewValue());
+		boolean forget = off && FacetteCompanionConfig.REMEMBER_CHARACTER.equals(event.getKey());
+		boolean clearLoot = off && FacetteCompanionConfig.SHARE_LOOT.equals(event.getKey());
+		clientThread.invoke(() ->
+		{
+			PublisherRunContext run = liveRun();
+			if (run != null)
+			{
+				updateSettings(run);
+				if (clearLoot)
+				{
+					run.getState().getCharacter().clearLoot();
+				}
+			}
+			if (forget)
+			{
+				new CharacterIds(configManager).forgetAll();
+			}
+		});
 	}
 
 	/**
@@ -470,6 +828,57 @@ public class FacetteTelemetryPlugin extends Plugin
 			return;
 		}
 		run.getState().endCharacterSession();
+		run.getBankList().clear();
+	}
+
+	/**
+	 * Loot from a monster or a pickpocket, as the game's own loot tracker reports it: the player's own
+	 * share. RuneLite holds it until the next game tick, so what comes before a session's second one can
+	 * be from the login before, and isn't counted.
+	 */
+	@Subscribe
+	public void onServerNpcLoot(ServerNpcLoot event)
+	{
+		PublisherRunContext run = liveRun();
+		if (!accountDocument || run == null || !run.isInitialized() || !config.shareLoot()
+			|| run.getState().getSessionTicks() < PROGRESS_FIRST_TICK)
+		{
+			return;
+		}
+		run.getState().getCharacter().observeLoot(run.getState().getCharacterSessionId(),
+			event.getComposition().getId(),
+			event.getItems().stream().mapToInt(ItemStack::getId).toArray(),
+			event.getItems().stream().mapToInt(ItemStack::getQuantity).toArray(),
+			wallClockMillis.getAsLong());
+	}
+
+	/**
+	 * A hit on a monster: the player's own, a 0 included, or somebody else's. Poison, venom and the like
+	 * are neither. A hit on a player is never looked at.
+	 */
+	@Subscribe
+	public void onHitsplatApplied(HitsplatApplied event)
+	{
+		boolean mine = event.getHitsplat().isMine();
+		PublisherRunContext run = liveRun();
+		if (!accountDocument || run == null || !run.isInitialized() || !(event.getActor() instanceof NPC)
+			|| !mine && !event.getHitsplat().isOthers())
+		{
+			return;
+		}
+		run.getState().getCharacter().observeHit(run.getState().getCharacterSessionId(),
+			(NPC) event.getActor(), mine, npc -> npcUtil.isDying(npc), wallClockMillis.getAsLong());
+	}
+
+	@Subscribe
+	public void onNpcDespawned(NpcDespawned event)
+	{
+		PublisherRunContext run = liveRun();
+		if (accountDocument && run != null && run.isInitialized())
+		{
+			run.getState().getCharacter().observeDespawn(run.getState().getCharacterSessionId(),
+				event.getNpc(), wallClockMillis.getAsLong());
+		}
 	}
 
 	/**
@@ -489,7 +898,7 @@ public class FacetteTelemetryPlugin extends Plugin
 			return;
 		}
 		PublisherRunContext run = liveRun();
-		if (run == null || !run.isInitialized() || !run.getState().isSchema5Enabled())
+		if (run == null || !run.isInitialized())
 		{
 			return;
 		}
@@ -562,16 +971,13 @@ public class FacetteTelemetryPlugin extends Plugin
 	}
 
 	/**
-	 * Reads quests, diaries and Combat Achievement tiers for schema 5, a bounded amount per tick:
-	 * from the second sampled tick of a character session, and only while the skill totals are
-	 * current, which is the sign that the login variable sync has arrived.
+	 * Reads quests, diaries, Combat Achievement tiers, the Slayer rewards, the rune pouch, what the
+	 * Slayer task started with, the general area and the timed effects, a bounded amount per tick: from the second sampled tick of a character session, and
+	 * only while the skill totals are current, which is the sign that the login variable sync has
+	 * arrived.
 	 */
 	private void readAccountProgress(TelemetryState state)
 	{
-		if (!state.isSchema5Enabled())
-		{
-			return;
-		}
 		String session = state.getCharacterSessionId();
 		if (session == null)
 		{
@@ -584,15 +990,83 @@ public class FacetteTelemetryPlugin extends Plugin
 		}
 		TelemetryAccountState account = state.getAccount();
 		long at = wallClockMillis.getAsLong();
-		readQuestBatch(account, session, at);
+		readQuestBatch(account, state.getCharacter(), session, at);
+		readRunePouch(state.getCharacter(), session, at);
+		state.getCharacter().observeSlayerTask(session,
+			client.getVarpValue(VarPlayerID.SLAYER_COUNT_ORIGINAL),
+			client.getVarpValue(VarPlayerID.SLAYER_COUNT), at);
 		if ((tick - PROGRESS_FIRST_TICK) % PROGRESS_REFRESH_TICKS == 0)
 		{
 			account.observeDiaries(session, readDiaryTiers(), at);
 			account.observeCombatAchievements(session, readCombatAchievementTiers(), at);
+			readSlayerRewards(state.getCharacter(), session, at);
+			// Not straight after a world hop, which sends the variables again.
+			if (state.getTicksSinceLogin() >= PROGRESS_FIRST_TICK)
+			{
+				state.getCharacter().observeDailies(session, client::getVarbitValue, at);
+			}
+			state.getCharacter().observeRecords(session, client::getVarpValue, client::getVarbitValue, at);
+		}
+		if (config.shareArea())
+		{
+			state.getCharacter().observePlace(session, MapArea.read(client),
+				client.getVarbitValue(VarbitID.INSIDE_WILDERNESS) != 0, at);
+		}
+		// A world hop sends the variables again, so this waits after one as it does after a login.
+		if (state.getTicksSinceLogin() >= PROGRESS_FIRST_TICK)
+		{
+			state.getCharacter().observeEffects(session, client::getVarpValue, client::getVarbitValue, at);
+			state.getCharacter().observeTears(session, client.getVarbitValue(VarbitID.TOG_TEARS_COLLECTED), at);
 		}
 	}
 
-	private void readQuestBatch(TelemetryAccountState account, String session, long at)
+	// Plain variable reads. Nothing here needs the rewards window to be open.
+	private void readSlayerRewards(TelemetryCharacterState character, String session, long at)
+	{
+		int[] unlocks = new int[SLAYER_UNLOCK_VARPS.length];
+		for (int i = 0; i < unlocks.length; i++)
+		{
+			unlocks[i] = client.getVarpValue(SLAYER_UNLOCK_VARPS[i]);
+		}
+		int[][] blocked = new int[SLAYER_BLOCK_VARBITS.length][];
+		for (int i = 0; i < blocked.length; i++)
+		{
+			blocked[i] = readVarbits(SLAYER_BLOCK_VARBITS[i]);
+		}
+		character.observeSlayerRewards(session,
+			client.getVarbitValue(VarbitID.SLAYER_POINTS),
+			client.getVarbitValue(VarbitID.SLAYER_MASTER),
+			client.getVarbitValue(VarbitID.SLAYER_TASKS_COMPLETED),
+			client.getVarbitValue(VarbitID.SLAYER_WILDERNESS_TASKS_COMPLETED),
+			client.getVarpValue(VarPlayerID.SLAYER_MORTIMER_TASKS_COMPLETED),
+			unlocks, blocked, at);
+	}
+
+	private void readRunePouch(TelemetryCharacterState character, String session, long at)
+	{
+		character.observeRunePouch(session, readVarbits(RUNE_POUCH_TYPE_VARBITS),
+			readVarbits(RUNE_POUCH_QUANTITY_VARBITS), this::runeItemId, at);
+	}
+
+	// The item a rune pouch type stands for, from the game's own enumeration, or -1.
+	private int runeItemId(int type)
+	{
+		EnumComposition runes = client.getEnum(EnumID.RUNEPOUCH_RUNE);
+		return runes == null ? -1 : runes.getIntValue(type);
+	}
+
+	private int[] readVarbits(int[] varbits)
+	{
+		int[] values = new int[varbits.length];
+		for (int i = 0; i < varbits.length; i++)
+		{
+			values[i] = client.getVarbitValue(varbits[i]);
+		}
+		return values;
+	}
+
+	private void readQuestBatch(TelemetryAccountState account, TelemetryCharacterState character, String session,
+		long at)
 	{
 		int size = QUEST_CATALOGUE.length;
 		int start = account.claimQuestBatch(QUESTS_PER_TICK);
@@ -604,9 +1078,12 @@ public class FacetteTelemetryPlugin extends Plugin
 		{
 			int index = (start + i) % size;
 			Quest quest = QUEST_CATALOGUE[index];
+			String questState = readQuestState(quest);
 			account.observeQuest(session, index,
-				new TelemetryAccountState.QuestEntry(quest.getId(), quest.getName(), readQuestState(quest)),
-				at);
+				new TelemetryAccountState.QuestEntry(quest.getId(), quest.getName(), questState), at);
+			int stage = TelemetryAccountState.QUEST_IN_PROGRESS.equals(questState)
+				? QuestStages.read(client, quest.getId()) : QuestStages.NOT_KNOWN;
+			character.observeQuestStage(session, quest.getId(), stage, at);
 		}
 	}
 
@@ -695,8 +1172,12 @@ public class FacetteTelemetryPlugin extends Plugin
 		run.getState().observeXp(skill.name(), skill.ordinal(), statChanged.getXp());
 	}
 
-	/** Reads supported client state into the given state. Called from the client thread only. */
-	private void sampleClientState(TelemetryState state)
+	/**
+	 * Reads supported client state into the given state. Called from the client thread only.
+	 *
+	 * @param gameTick whether a game tick passed, which the sample as the plugin starts is not
+	 */
+	private void sampleClientState(TelemetryState state, boolean gameTick)
 	{
 		GameState gameState = client.getGameState();
 		boolean loggedIn = gameState == GameState.LOGGED_IN;
@@ -707,6 +1188,10 @@ public class FacetteTelemetryPlugin extends Plugin
 		{
 			if (loggedIn)
 			{
+				if (gameTick)
+				{
+					state.countLoginTick();
+				}
 				sampleLoggedInState(state);
 				completed = true;
 			}
@@ -754,12 +1239,9 @@ public class FacetteTelemetryPlugin extends Plugin
 
 		state.updateCombat(readAttackStyle(), readActivePrayers());
 		state.updateTarget(readNpcTarget(localPlayer));
-		state.updateEquipment(readEquipmentSlots());
-		state.updateInventory(readInventorySlots());
+		state.updateContainers(readEquipmentSlots(), readInventorySlots());
 
-		state.markPlayerStateComplete();
-
-		// Schema 3, read after the completeness mark on purpose. These groups answer for themselves
+		// The groups with a capability. These answer for themselves
 		// through the document's capabilities, so one of them failing to read leaves the rest of the
 		// snapshot valid instead of nulling a player's whole document.
 		//
@@ -1012,8 +1494,8 @@ public class FacetteTelemetryPlugin extends Plugin
 			npc.isDead());
 	}
 
-	// Null means "not read", so the state keeps what it last saw rather than reporting everything
-	// as unequipped.
+	// Null means "not provided". The state decides what that says: nothing known, kept from before, or
+	// empty.
 	private List<TelemetryItemSlot> readEquipmentSlots()
 	{
 		Item[] worn = itemsOf(InventoryID.WORN);
@@ -1107,10 +1589,12 @@ public class FacetteTelemetryPlugin extends Plugin
 	// task that throws is cancelled by its executor and would silently end publication.
 	private void publishTick(PublisherRunContext run)
 	{
-		if (!run.isCurrent())
+		// A game that stands still must not look live. The file stops advancing and reads as stale.
+		if (!run.isCurrent() || !run.isGameRunning(clientThread))
 		{
 			return;
 		}
+		refreshPlan(run);
 		// The account document first, so the snapshot that follows can reference it. It is optional,
 		// so its own failure is contained here and never costs the snapshot its publication.
 		try
@@ -1121,6 +1605,8 @@ public class FacetteTelemetryPlugin extends Plugin
 		{
 			log.warn("Account document publication failed; the snapshot is still published", e);
 		}
+		publishCharacter(run);
+		publishNotes(run, run.getState().getCharacterSessionId());
 		try
 		{
 			if (run.getState().isPublicationDue(HEARTBEAT_INTERVAL_MILLIS))
@@ -1135,14 +1621,27 @@ public class FacetteTelemetryPlugin extends Plugin
 		}
 	}
 
+	private static void refreshPlan(PublisherRunContext run)
+	{
+		try
+		{
+			run.getBankList().refreshPlan();
+		}
+		catch (RuntimeException e)
+		{
+			// Logged without the file's contents. It never costs the export a publication.
+			log.warn("Looking for a bank plan failed", e);
+		}
+	}
+
 	/**
-	 * The schema-5 account document, when one is due. Committed before the state file that will
+	 * The account document, when one is due. Committed before the state file that will
 	 * reference it, so a reader never finds a reference to a revision that is not on disk yet.
 	 */
 	private void publishAccountIfDue(PublisherRunContext run)
 	{
 		ManagedExport export = run.getManagedExport();
-		if (export == null || !export.isAvailable() || export.getAccountWriter() == null)
+		if (!export.isAvailable() || export.getAccountWriter() == null)
 		{
 			return;
 		}
@@ -1162,7 +1661,7 @@ public class FacetteTelemetryPlugin extends Plugin
 			log.debug("Published account document revision={} ({} bytes)",
 				document.getRevision(), bytes);
 		}
-		catch (TelemetrySnapshotWriter.CommitNotAuthorizedException e)
+		catch (ManagedFileWriter.CommitNotAuthorizedException e)
 		{
 			log.debug("Abandoned an account document superseded by a newer plugin run");
 		}
@@ -1175,13 +1674,77 @@ public class FacetteTelemetryPlugin extends Plugin
 	}
 
 	/**
-	 * The final write as the plugin stops: the account document, when this run writes one, is
-	 * cleared first, so a stopped plugin leaves no character's bank behind looking current, then the
-	 * inactive snapshot.
+	 * The character document, when one is due. No other file references it, and any failure is
+	 * contained here, so it never costs another file its publication.
+	 */
+	private void publishCharacter(PublisherRunContext run)
+	{
+		try
+		{
+			ManagedExport export = run.getManagedExport();
+			if (!export.isAvailable() || export.getCharacterWriter() == null)
+			{
+				return;
+			}
+			TelemetryCharacterState character = run.getState().getCharacter();
+			TelemetryCharacterState.Document document =
+				character.prepareDocument(ACCOUNT_WRITE_INTERVAL_MILLIS);
+			if (document == null)
+			{
+				return;
+			}
+			int bytes = export.getCharacterWriter().write(
+				document.getBytes(), publishLock, run::isCommitAuthorized);
+			character.markCommitted(document);
+			log.debug("Published character document revision={} ({} bytes)",
+				document.getRevision(), bytes);
+		}
+		catch (ManagedFileWriter.CommitNotAuthorizedException e)
+		{
+			log.debug("Abandoned a character document superseded by a newer plugin run");
+		}
+		catch (IOException | RuntimeException e)
+		{
+			// Logged without the payload. The revision was not consumed, so this is retried.
+			log.warn("Unable to publish the character document; the other files still are", e);
+		}
+	}
+
+	/**
+	 * What other plugins saved, written or removed. Like the character document it never costs another file
+	 * its publication.
+	 *
+	 * @param session the character session there is now, or null to remove the file
+	 */
+	private void publishNotes(PublisherRunContext run, String session)
+	{
+		try
+		{
+			if (run.getNotesFile() != null && run.getManagedExport().isAvailable())
+			{
+				run.getNotesFile().publish(session, NOTES_WRITE_INTERVAL_MILLIS, publishLock,
+					run::isCommitAuthorized);
+			}
+		}
+		catch (ManagedFileWriter.CommitNotAuthorizedException e)
+		{
+			log.debug("Abandoned a notes file superseded by a newer plugin run");
+		}
+		catch (IOException | RuntimeException e)
+		{
+			// Logged without any of the lines. It is tried again at the next turn.
+			log.warn("Unable to bring the notes file up to date; the other files still are", e);
+		}
+	}
+
+	/**
+	 * The final write as the plugin stops: the account and character documents, when this run writes
+	 * them, are cleared first, so a stopped plugin leaves no character's bank behind looking current,
+	 * then the inactive snapshot.
 	 */
 	private void publishFinal(PublisherRunContext run)
 	{
-		if (run.getManagedExport() != null && accountDocument)
+		if (accountDocument)
 		{
 			run.getState().getAccount().close();
 			try
@@ -1192,6 +1755,9 @@ public class FacetteTelemetryPlugin extends Plugin
 			{
 				log.warn("Account document clearing failed; the inactive snapshot is still published", e);
 			}
+			run.getState().getCharacter().close();
+			publishCharacter(run);
+			publishNotes(run, null);
 		}
 		publish(run, false);
 	}
@@ -1199,7 +1765,7 @@ public class FacetteTelemetryPlugin extends Plugin
 	private void publish(PublisherRunContext run, boolean pluginActive)
 	{
 		ManagedExport export = run.getManagedExport();
-		if (export != null && !export.isAvailable())
+		if (!export.isAvailable())
 		{
 			// Already logged once, when the directory could not be opened. Nothing is written.
 			return;
@@ -1210,85 +1776,22 @@ public class FacetteTelemetryPlugin extends Plugin
 		{
 			// The authority check runs inside the writer, immediately before it replaces the
 			// target, rather than here where a slow write could make the answer stale.
-			int bytes = run.getWriter().write(snapshot, publishLock, run::isCommitAuthorized);
+			int bytes = export.getStateWriter().write(
+				snapshot.toJsonBytes(), publishLock, run::isCommitAuthorized);
 			publishingState.recordPublished();
 			log.debug("Published telemetry snapshot seq={} ({} bytes)", snapshot.getSeq(), bytes);
+			export.logReadiness(snapshot.getReadinessState(), snapshot.getReadinessMissing());
 		}
-		catch (TelemetrySnapshotWriter.CommitNotAuthorizedException e)
+		catch (ManagedFileWriter.CommitNotAuthorizedException e)
 		{
 			// A newer run started while this one was writing; the target is untouched.
 			log.debug("Abandoned a telemetry snapshot superseded by a newer plugin run");
-			return;
 		}
 		catch (IOException e)
 		{
 			// Logged without the payload. The sequence did not advance, so this is retried.
-			log.warn("Unable to publish telemetry snapshot to {}", run.getWriter().getTarget(), e);
-			return;
-		}
-
-		// Schema 4 follows schema 3 and only once schema 3 has committed. The sequence is schema 3's,
-		// so writing schema 4 first could put a number on disk that a failed schema-3 write then
-		// reuses for different content. A schema-4 failure changes nothing about schema 3: its
-		// number is spent, and the next publication rewrites schema 4 under a higher one.
-		publishSchema4(run, snapshot);
-		publishSchema5(run, snapshot);
-	}
-
-	/**
-	 * Schema 5, last, under the same number. Like schema 4 it never affects the schema-3 file: a
-	 * failure here leaves it as it is and is retried by the next publication.
-	 */
-	private void publishSchema5(PublisherRunContext run, TelemetrySnapshot snapshot)
-	{
-		TelemetrySnapshot view = snapshot.getSchema5View();
-		ManagedExport export = run.getManagedExport();
-		if (view == null || export == null || !export.isAvailable() || export.getStateWriter() == null)
-		{
-			return;
-		}
-		try
-		{
-			int bytes = export.getStateWriter().write(
-				view.toJsonBytes(TelemetrySnapshot.SCHEMA_5), publishLock, run::isCommitAuthorized);
-			log.debug("Published schema-5 telemetry snapshot seq={} ({} bytes)",
-				view.getSeq(), bytes);
-			export.logReadiness(view.getReadinessState(), view.getReadinessMissing());
-		}
-		catch (TelemetrySnapshotWriter.CommitNotAuthorizedException e)
-		{
-			log.debug("Abandoned a telemetry snapshot superseded by a newer plugin run");
-		}
-		catch (IOException e)
-		{
 			log.warn("Unable to publish telemetry snapshot to {}",
 				export.getStateWriter().describeTarget(), e);
-		}
-	}
-
-	private void publishSchema4(PublisherRunContext run, TelemetrySnapshot snapshot)
-	{
-		TelemetrySnapshotWriter schema4Writer = run.getSchema4Writer();
-		if (schema4Writer == null)
-		{
-			return;
-		}
-		try
-		{
-			int bytes = schema4Writer.write(snapshot, publishLock, run::isCommitAuthorized);
-			log.debug("Published schema-4 telemetry snapshot seq={} ({} bytes)",
-				snapshot.getSeq(), bytes);
-		}
-		catch (TelemetrySnapshotWriter.CommitNotAuthorizedException e)
-		{
-			// A newer run started while this one was writing; the target is untouched.
-			log.debug("Abandoned a telemetry snapshot superseded by a newer plugin run");
-		}
-		catch (IOException e)
-		{
-			// Logged without the payload. Schema 3 already holds this number, so the file is left
-			// for the next publication, a change or the heartbeat, to rewrite under a higher one.
-			log.warn("Unable to publish telemetry snapshot to {}", schema4Writer.getTarget(), e);
 		}
 	}
 

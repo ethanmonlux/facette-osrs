@@ -33,10 +33,11 @@ import lombok.extern.slf4j.Slf4j;
 
 /**
  * One run's output in the plugin's managed directory, which RuneLite provides through
- * {@code Filepath}: {@code state-v3.json}, {@code state-v4.json}, {@code state-v5.json} and, when the
- * run writes one, {@code account-v5.json}. The directory is opened on the publisher thread on first
- * use, so enabling the plugin never waits on the filesystem. Until it can be opened the run writes
- * nothing, and it is asked for again every few seconds.
+ * {@code Filepath}: {@code state-v5.json} and, when the
+ * run writes them, {@code account-v5.json}, {@code character-v5.json} and {@code notes-v1.json}. The directory is opened on
+ * the publisher thread on first use, so enabling the plugin never waits on the filesystem. Until it can be opened the run writes
+ * nothing, and it is asked for again every few seconds. What earlier versions left in it is removed
+ * once, when it is opened.
  *
  * Used from the run's publisher thread only.
  */
@@ -45,7 +46,7 @@ final class ManagedExport
 {
 	static final String STATE_FILE_NAME = "state-v5.json";
 
-	// Schema 4's worst case plus the schema-5 suffix, with room to spare. Pinned by a test.
+	// The state document's worst case, with room to spare. Pinned by a test.
 	static final int MAX_STATE_BYTES = 32_768;
 
 	// How long after a failed attempt the directory is asked for again. Opening it can fail
@@ -53,9 +54,19 @@ final class ManagedExport
 	// second client doing the same at the same moment, or a file held open, can make that fail.
 	static final long RETRY_INTERVAL_MILLIS = 5_000L;
 
+	// The state files earlier versions of the plugin wrote here, and how the names of the last two's
+	// temporary files start. These exact names and nothing else are removed.
+	private static final String[] OLD_FILE_NAMES = {
+		"state-v1.json", "state-v2.json", "state-v3.json", "state-v4.json",
+	};
+	private static final String[] OLD_TEMP_PREFIXES = {"state-v3-", "state-v4-"};
+	private static final String TEMP_SUFFIX = ".tmp";
+
+	// A younger one may still be another client's, running an earlier version.
+	static final long OLD_FILE_AGE_MILLIS = 60_000L;
+
 	private final Supplier<SnapshotStore> stores;
 	private final LongSupplier clock;
-	private final boolean schema5;
 	private final boolean accountDocument;
 	private boolean attempted;
 	private long lastAttemptAtMillis;
@@ -64,6 +75,7 @@ final class ManagedExport
 	private volatile SnapshotStore resolvedStore;
 	private ManagedFileWriter stateWriter;
 	private ManagedFileWriter accountWriter;
+	private ManagedFileWriter characterWriter;
 
 	// The directory every file of this run is written through. It resolves the real store on first
 	// use; until then nothing has touched the filesystem.
@@ -93,25 +105,35 @@ final class ManagedExport
 		{
 			require().deleteStale(prefix, suffix, cutoffMillis);
 		}
+
+		@Override
+		public byte[] read(String fileName, int maxBytes) throws IOException
+		{
+			return require().read(fileName, maxBytes);
+		}
+
+		@Override
+		public void deleteIfExists(String fileName) throws IOException
+		{
+			require().deleteIfExists(fileName);
+		}
 	};
 
 	// The readiness last logged, so a transition is logged once rather than on every publication.
 	private String loggedReadiness;
 
 	/**
-	 * @param schema5 whether this run writes {@code state-v5.json}
-	 * @param accountDocument whether this run writes {@code account-v5.json}; only with schema 5
+	 * @param accountDocument whether this run writes {@code account-v5.json} and
+	 *     {@code character-v5.json} beside {@code state-v5.json}
 	 */
-	ManagedExport(Supplier<SnapshotStore> stores, LongSupplier clock, boolean schema5,
-		boolean accountDocument)
+	ManagedExport(Supplier<SnapshotStore> stores, LongSupplier clock, boolean accountDocument)
 	{
 		this.stores = Objects.requireNonNull(stores, "stores");
 		this.clock = Objects.requireNonNull(clock, "clock");
-		this.schema5 = schema5;
-		this.accountDocument = schema5 && accountDocument;
+		this.accountDocument = accountDocument;
 	}
 
-	/** The run's directory, for the schema-3 and schema-4 writers. Opened on first use. */
+	/** The run's directory, for the bank plan and the notes file. Opened on first use. */
 	SnapshotStore getStore()
 	{
 		return store;
@@ -160,18 +182,48 @@ final class ManagedExport
 		{
 			log.info("Facette Telemetry opened its managed directory; publishing resumes");
 		}
-		if (schema5)
-		{
-			stateWriter = new ManagedFileWriter(store, STATE_FILE_NAME, MAX_STATE_BYTES, clock);
-		}
+		stateWriter = new ManagedFileWriter(store, STATE_FILE_NAME, MAX_STATE_BYTES, clock);
 		if (accountDocument)
 		{
 			accountWriter = new ManagedFileWriter(store, TelemetrySnapshot.ACCOUNT_FILE_NAME,
 				TelemetryAccountState.MAX_DOCUMENT_BYTES, clock);
+			characterWriter = new ManagedFileWriter(store, TelemetryCharacterState.FILE_NAME,
+				TelemetryCharacterState.MAX_DOCUMENT_BYTES, clock);
 		}
 		// Published last, so the writers above exist before anything can use the directory.
 		resolvedStore = opened;
+		removeOldFiles(opened, now - OLD_FILE_AGE_MILLIS);
 		return true;
+	}
+
+	/**
+	 * Removes the state files earlier versions wrote, which nothing updates any more. One that is in
+	 * use or too recent is left for the next start, and no failure costs this run anything.
+	 */
+	private static void removeOldFiles(SnapshotStore directory, long cutoffMillis)
+	{
+		for (String name : OLD_FILE_NAMES)
+		{
+			// The whole name as the start and as the end: only a file called exactly that matches.
+			removeOld(directory, name, name, cutoffMillis);
+		}
+		for (String prefix : OLD_TEMP_PREFIXES)
+		{
+			removeOld(directory, prefix, TEMP_SUFFIX, cutoffMillis);
+		}
+	}
+
+	private static void removeOld(SnapshotStore directory, String prefix, String suffix,
+		long cutoffMillis)
+	{
+		try
+		{
+			directory.deleteStale(prefix, suffix, cutoffMillis);
+		}
+		catch (IOException | RuntimeException e)
+		{
+			log.debug("Unable to remove an earlier version's state file", e);
+		}
 	}
 
 	private SnapshotStore require() throws IOException
@@ -183,7 +235,7 @@ final class ManagedExport
 		return resolvedStore;
 	}
 
-	/** The schema-5 state file's writer, or null when this run writes no schema 5. */
+	/** The state file's writer, or null until the directory is open. */
 	ManagedFileWriter getStateWriter()
 	{
 		return stateWriter;
@@ -193,6 +245,12 @@ final class ManagedExport
 	ManagedFileWriter getAccountWriter()
 	{
 		return accountWriter;
+	}
+
+	/** The character document's writer, or null when this run writes no character document. */
+	ManagedFileWriter getCharacterWriter()
+	{
+		return characterWriter;
 	}
 
 	/**

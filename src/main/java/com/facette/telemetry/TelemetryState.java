@@ -60,6 +60,18 @@ final class TelemetryState
 
 	private static final String UNKNOWN_GAME_STATE = "UNKNOWN";
 
+	private static final String LOADING_GAME_STATE = "LOADING";
+
+	/**
+	 * From this game tick after a login or world hop on, a backpack that never came is an empty one, as
+	 * long as the worn items did come, and the other way round. The game sends both within a second of a
+	 * login, and leaves out the one with nothing in it.
+	 */
+	static final int CONTAINERS_SETTLED_TICK = 10;
+
+	/** However often something changes, the state file is written at most this often. */
+	static final long CHANGE_INTERVAL_MILLIS = 1_000L;
+
 	// RuneLite's aggregate-experience sentinel, which is not a real trainable skill.
 	private static final String OVERALL_SKILL_NAME = "overall";
 
@@ -85,18 +97,16 @@ final class TelemetryState
 	// absorb every gain that landed in that window.
 	private final Map<String, RetainedXp> preInitialXp = new HashMap<>();
 
-	// Schema 5. Mints the random character-session identifier; never derived from the account.
+	// Mints the random character-session identifier; never derived from the account.
 	private final Supplier<String> characterSessionIds;
-
-	// Whether this state builds a schema-5 view beside the gated snapshot.
-	private final boolean schema5Enabled;
 
 	private final TelemetryAccountState account;
 
+	private final TelemetryCharacterState character;
+
 	/**
-	 * How one schema-5 group was last read: the sample that first read the value it carries, the
-	 * latest sample that read it, and whether the latest sample did. Kept apart from the values so
-	 * the schema-3 and schema-4 documents are built exactly as before.
+	 * How one group was last read: the sample that first read the value it carries, the
+	 * latest sample that read it, and whether the latest sample did. Kept apart from the values.
 	 */
 	private static final class GroupTracker
 	{
@@ -168,12 +178,12 @@ final class TelemetryState
 	private final GroupTracker slayerRead = new GroupTracker();
 	private final GroupTracker grandExchangeRead = new GroupTracker();
 
-	// The character session schema 5 reports. Survives a world hop and a loading screen; discarded at
+	// The character session the document reports. Survives a world hop and a loading screen; discarded at
 	// a session boundary.
 	private String characterSessionId;
 
 	// Whether a live sample has run since the client last reached the logged-in state. This, not the
-	// game state, is what schema 5's loggedIn reports.
+	// game state, is what the exported loggedIn reports.
 	private boolean sampledSinceLogin;
 
 	// The wall-clock time of the sample in progress, so every group a sample reads carries one time.
@@ -181,6 +191,12 @@ final class TelemetryState
 
 	// Game ticks sampled in this character session, for pacing the account reads.
 	private long sessionTicks;
+
+	// Game ticks since the login or world hop, and which containers the client has provided since then.
+	// A loading screen keeps all three.
+	private long ticksSinceLogin;
+	private boolean equipmentReceived;
+	private boolean inventoryReceived;
 
 	// The account revision committed for the current character session, or null.
 	private Long committedAccountRevision;
@@ -289,10 +305,6 @@ final class TelemetryState
 	private String gameState = UNKNOWN_GAME_STATE;
 	private boolean loggedIn;
 
-	// What the exported loggedIn flag reports: not that the client is at the logged-in game state,
-	// but that this document's player data is valid. The two differ for up to one tick.
-	private boolean playerStateComplete;
-
 	private Integer world;
 	private Integer combatLevel;
 
@@ -322,8 +334,8 @@ final class TelemetryState
 	private Integer lastDelta;
 	private Long lastChangedAt;
 
-	// The schema-3 groups. Each is null until a live sample reads it and null again the moment the
-	// snapshot stops carrying player data, which is what makes every capability answer honest
+	// The groups with a capability of their own. Each is null until a live sample reads it and null
+	// again the moment the snapshot stops carrying player data, which is what makes every capability answer honest
 	// without anything having to remember to say so.
 	private List<TelemetrySkillState> skillStates;
 	private Integer accountTypeId;
@@ -336,23 +348,23 @@ final class TelemetryState
 
 	TelemetryState(String instanceId, LongSupplier wallClockMillis, LongSupplier elapsedNanos)
 	{
-		this(instanceId, wallClockMillis, elapsedNanos, false, 0, () -> UUID.randomUUID().toString());
+		this(instanceId, wallClockMillis, elapsedNanos, 0, () -> UUID.randomUUID().toString());
 	}
 
 	/**
-	 * A state that also builds the schema-5 view of each publication, with the given number of quests
-	 * in its catalogue and the given source of character-session identifiers.
+	 * A state with the given number of quests in its catalogue and the given source of
+	 * character-session identifiers.
 	 */
 	TelemetryState(String instanceId, LongSupplier wallClockMillis, LongSupplier elapsedNanos,
-		boolean schema5Enabled, int questCatalogueSize, Supplier<String> characterSessionIds)
+		int questCatalogueSize, Supplier<String> characterSessionIds)
 	{
 		this.instanceId = Objects.requireNonNull(instanceId, "instanceId");
 		this.wallClockMillis = Objects.requireNonNull(wallClockMillis, "wallClockMillis");
 		this.elapsedNanos = Objects.requireNonNull(elapsedNanos, "elapsedNanos");
-		this.schema5Enabled = schema5Enabled;
 		this.characterSessionIds = Objects.requireNonNull(characterSessionIds, "characterSessionIds");
 		this.account = new TelemetryAccountState(
 			instanceId, questCatalogueSize, wallClockMillis, elapsedNanos);
+		this.character = new TelemetryCharacterState(instanceId, wallClockMillis, elapsedNanos);
 		// Elapsed readings carry no meaningful origin, so the first interval is measured from here.
 		this.lastPublishAtElapsedNanos = elapsedNanos.getAsLong();
 	}
@@ -362,9 +374,9 @@ final class TelemetryState
 		return account;
 	}
 
-	boolean isSchema5Enabled()
+	TelemetryCharacterState getCharacter()
 	{
-		return schema5Enabled;
+		return character;
 	}
 
 	synchronized String getCharacterSessionId()
@@ -391,11 +403,12 @@ final class TelemetryState
 			committedAccountRevision = null;
 		}
 		account.beginSession(characterSessionId);
+		character.beginSession(characterSessionId);
 		return characterSessionId;
 	}
 
 	/**
-	 * Closes a sample. A logged-in sample that completed is what makes schema 5 report the character;
+	 * Closes a sample. A logged-in sample that completed is what makes the document report the character;
 	 * one that threw part-way through does not.
 	 */
 	synchronized void endSample(boolean completed)
@@ -415,6 +428,39 @@ final class TelemetryState
 			return 0L;
 		}
 		return ++sessionTicks;
+	}
+
+	/** How many sampled game ticks the current character session has had. */
+	synchronized long getSessionTicks()
+	{
+		return sessionTicks;
+	}
+
+	/** Counts a game tick since the login or world hop. Called before that tick's containers are read. */
+	synchronized void countLoginTick()
+	{
+		if (loggedIn)
+		{
+			ticksSinceLogin++;
+		}
+	}
+
+	/** Whether a backpack the client has not provided is an empty one by now. */
+	synchronized boolean isBackpackTakenAsEmpty()
+	{
+		return isTakenAsEmpty(inventoryReceived, equipmentReceived);
+	}
+
+	// Without the other container nothing shows that the game has sent them at all.
+	private boolean isTakenAsEmpty(boolean received, boolean otherReceived)
+	{
+		return loggedIn && !received && otherReceived && ticksSinceLogin >= CONTAINERS_SETTLED_TICK;
+	}
+
+	/** Game ticks since the login or world hop. */
+	synchronized long getTicksSinceLogin()
+	{
+		return ticksSinceLogin;
 	}
 
 	/** Whether the client's skill totals were read on the latest sample. */
@@ -505,6 +551,13 @@ final class TelemetryState
 			clearPlayerDerived();
 		}
 
+		if (sessionEnded || !loggedIn && !LOADING_GAME_STATE.equals(gameState))
+		{
+			ticksSinceLogin = 0L;
+			equipmentReceived = false;
+			inventoryReceived = false;
+		}
+
 		if (sessionEnded)
 		{
 			xpBaselines.clear();
@@ -526,6 +579,7 @@ final class TelemetryState
 			committedAccountRevision = set(committedAccountRevision, null);
 			sessionTicks = 0L;
 			account.endSession();
+			character.endSession();
 		}
 	}
 
@@ -601,6 +655,27 @@ final class TelemetryState
 		}
 	}
 
+	/**
+	 * Both containers as one sample read them, null for one the client has not provided. Such a one is
+	 * recorded as empty when {@link #CONTAINERS_SETTLED_TICK} allows it, and as not read otherwise.
+	 */
+	synchronized void updateContainers(List<TelemetryItemSlot> equipment,
+		List<TelemetryItemSlot> inventory)
+	{
+		if (!loggedIn)
+		{
+			return;
+		}
+		equipmentReceived |= equipment != null;
+		inventoryReceived |= inventory != null;
+		updateEquipment(isTakenAsEmpty(equipmentReceived, inventoryReceived)
+			? Collections.nCopies(TelemetrySnapshot.EQUIPMENT_SLOTS.size(), TelemetryItemSlot.EMPTY)
+			: equipment);
+		updateInventory(isTakenAsEmpty(inventoryReceived, equipmentReceived)
+			? Collections.nCopies(INVENTORY_CAPACITY, TelemetryItemSlot.EMPTY)
+			: inventory);
+	}
+
 	// Any other size is refused rather than padded, which would claim slots never reported.
 	synchronized boolean updateEquipment(List<TelemetryItemSlot> slots)
 	{
@@ -610,7 +685,7 @@ final class TelemetryState
 		}
 		if (slots == null || slots.size() != TelemetrySnapshot.EQUIPMENT_SLOTS.size())
 		{
-			// The last reading stays, as it always has for schemas 3 and 4. Schema 5 says it was
+			// The last reading stays, and the document says it was
 			// not re-read rather than presenting it as current.
 			untrack(equipmentRead, false);
 			return false;
@@ -651,9 +726,10 @@ final class TelemetryState
 	}
 
 	/**
-	 * Commits one already-gathered schema-3 sample as a single state transition.
+	 * Commits one already-gathered sample of the five groups with a capability as a single state
+	 * transition.
 	 *
-	 * This is the only way the five schema-3 groups reach the state, and that is the point of it
+	 * This is the only way those five groups reach the state, and that is the point of it
 	 * rather than a convenience. Publication runs on its own thread and {@link #nextSnapshot(boolean)}
 	 * takes the same monitor, so five separately synchronized mutators would let a publication land
 	 * between two of them and emit a document carrying this tick's skills beside the previous tick's
@@ -820,16 +896,16 @@ final class TelemetryState
 	}
 
 	/**
-	 * A schema-3 group whose fresh read failed becomes unavailable, rather than keeping what the
+	 * A capability group whose fresh read failed becomes unavailable, rather than keeping what the
 	 * last successful read saw.
 	 *
-	 * This is deliberately the opposite of what the schema-2 fields do. There, a null reading means
+	 * This is deliberately the opposite of what the other fields do. There, a null reading means
 	 * "not read this tick" and the state keeps its last value, because an equipment or inventory
 	 * block that blinked to empty would read as the player having taken everything off. Those fields
 	 * have no way to say "I could not read this", so holding the last real value is the least
 	 * misleading thing available.
 	 *
-	 * The schema-3 groups do have a way to say it. Keeping a stale group would publish it as
+	 * The capability groups do have a way to say it. Keeping a stale group would publish it as
 	 * supported beside a fresh {@code emittedAt}, which is last-known data presented as current --
 	 * the one thing the capability block promises never to do. So they clear, and the capability
 	 * says so.
@@ -856,32 +932,6 @@ final class TelemetryState
 	{
 		grandExchangeSlots = set(grandExchangeSlots, null);
 		untrack(grandExchangeRead, true);
-	}
-
-	/**
-	 * Records that the current live sample populated every player-derived value the schema requires.
-	 * Refused while any is missing, which makes "logged in implies a complete player block" true by
-	 * construction rather than by sampling order.
-	 */
-	synchronized boolean markPlayerStateComplete()
-	{
-		if (!loggedIn
-			|| world == null
-			|| combatLevel == null
-			|| hitpointsCurrent == null
-			|| hitpointsBase == null
-			|| prayerCurrent == null
-			|| prayerBase == null
-			|| runEnergyPercent == null
-			|| specialAttackPercent == null
-			|| activePrayers == null
-			|| equipmentSlots == null
-			|| inventorySlots == null)
-		{
-			return false;
-		}
-		playerStateComplete = set(playerStateComplete, true);
-		return true;
 	}
 
 	/**
@@ -1104,85 +1154,34 @@ final class TelemetryState
 	}
 
 	/**
-	 * Whether a publication is due: the state changed, or the last one is old enough that a reader
-	 * needs a fresh heartbeat. Measured against monotonic elapsed time, because a backward wall-clock
+	 * Whether a publication is due: the state changed and the last one is at least a second old, or it
+	 * is old enough that a reader needs a fresh heartbeat. A run's first one is always due. Measured against monotonic elapsed time, because a backward wall-clock
 	 * adjustment would stop a healthy idle plugin heartbeating for the size of the jump.
 	 */
 	synchronized boolean isPublicationDue(long heartbeatIntervalMillis)
 	{
-		if (dirty)
+		if (nextSeq == 0)
 		{
 			return true;
 		}
-		long heartbeatIntervalNanos = TimeUnit.MILLISECONDS.toNanos(heartbeatIntervalMillis);
-		return elapsedNanos.getAsLong() - lastPublishAtElapsedNanos >= heartbeatIntervalNanos;
+		long sinceLastMillis = TimeUnit.NANOSECONDS.toMillis(
+			elapsedNanos.getAsLong() - lastPublishAtElapsedNanos);
+		return sinceLastMillis >= (dirty ? CHANGE_INTERVAL_MILLIS : heartbeatIntervalMillis);
 	}
 
 	/**
 	 * Builds the next snapshot, carrying a sequence number that is consumed only if it reaches the
 	 * file. The final snapshot written at shutdown or disable passes false, which forces every
 	 * gameplay-derived field null.
+	 *
+	 * A character is reported once the client is logged in and this session has been sampled, whatever
+	 * containers the client has provided; each player group then says for itself whether the latest
+	 * sample read it.
 	 */
 	synchronized TelemetrySnapshot nextSnapshot(boolean pluginActive)
 	{
 		pendingVersion = version;
-
-		// Player-derived values are exported only when the client is live, the plugin is running,
-		// and a sample has populated them, whatever the fields currently hold.
-		boolean live = pluginActive && loggedIn && playerStateComplete;
 		long emittedAt = wallClockMillis.getAsLong();
-		TelemetrySnapshot.Builder b = TelemetrySnapshot.builder()
-			.envelope(instanceId, nextSeq, emittedAt);
-		if (schema5Enabled)
-		{
-			// Built under the same monitor from the same fields, so the two views of one
-			// publication can never describe two different moments.
-			b.schema5View(schema5View(pluginActive, emittedAt));
-		}
-
-		if (live)
-		{
-			b.session(pluginActive, gameState, true, world, combatLevel, trackingStartedAt)
-				.vitals(hitpointsCurrent, hitpointsBase, prayerCurrent, prayerBase,
-					runEnergyPercent, specialAttackPercent, weightKg)
-				.combat(attackStyle, activePrayers, target)
-				.equipment(equipmentSlots)
-				.inventory(usedSlots, freeSlots, inventorySlots)
-				.xp(lastSkill, lastDelta, lastChangedAt, exportedSkillGains())
-				// Carried as they stand rather than gated on being complete. A schema-3 group the
-				// client would not answer for is reported unavailable on its own, which is the
-				// point of the capabilities: one unreadable group must not null the document.
-				.skills(skillStates)
-				.account(accountTypeId)
-				.quests(questPoints)
-				.slayer(slayerRemaining, slayerTaskCreatureId, slayerTaskBossId, slayerTaskAreaId)
-				.grandExchange(grandExchangeSlots);
-		}
-		else
-		{
-			b.session(pluginActive, gameState, false, null, null, null)
-				.vitals(null, null, null, null, null, null, null)
-				.combat(null, null, null)
-				.equipment(null)
-				.inventory(null, null, null)
-				.xp(null, null, null, null)
-				.skills(null)
-				.account(null)
-				.quests(null)
-				.slayer(null, null)
-				.grandExchange(null);
-		}
-
-		return b.build();
-	}
-
-	/**
-	 * The schema-5 document for this publication. A character is reported once the client is logged
-	 * in and this session has been sampled, whatever containers the client has provided; each player
-	 * group then says for itself whether the latest sample read it.
-	 */
-	private TelemetrySnapshot schema5View(boolean pluginActive, long emittedAt)
-	{
 		TelemetrySnapshot.Builder b = TelemetrySnapshot.builder()
 			.envelope(instanceId, nextSeq, emittedAt);
 		boolean recognized = pluginActive && loggedIn && sampledSinceLogin
@@ -1292,7 +1291,6 @@ final class TelemetryState
 
 	private void clearPlayerDerived()
 	{
-		playerStateComplete = set(playerStateComplete, false);
 		sampledSinceLogin = set(sampledSinceLogin, false);
 		untrack(vitalsRead, true);
 		untrack(combatRead, true);
@@ -1315,7 +1313,7 @@ final class TelemetryState
 		freeSlots = set(freeSlots, null);
 		inventorySlots = set(inventorySlots, null);
 
-		// The schema-3 groups go with them. Each one becomes an unavailable capability by virtue of
+		// The capability groups go with them. Each one becomes an unavailable capability by virtue of
 		// being null, so a logged-out document reports that it has no skill totals, no account mode,
 		// no quest points, no task, and no offers, rather than showing what it last saw.
 		skillStates = set(skillStates, null);
