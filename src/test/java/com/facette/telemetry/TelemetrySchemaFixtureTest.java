@@ -42,7 +42,8 @@ import static org.junit.Assert.fail;
 import org.junit.Test;
 
 /**
- * Holds the committed schema-3 and schema-4 fixtures and the serializer to the same contract. The fixtures are
+ * Holds the committed state fixtures, the documents that link to them and the manifest together. That
+ * the serializer produces them byte for byte is checked in {@link TelemetrySchema5Test}. They are
  * the cross-repository consumer contract: the Facette adapter commits the same bytes, so if the
  * serializer changes shape without them, the contract has silently forked and this says so.
  *
@@ -52,55 +53,12 @@ import org.junit.Test;
  */
 public class TelemetrySchemaFixtureTest
 {
-	private static final String POPULATED_FIXTURE = "src/test/resources/facette-osrs-state-v3.json";
+	private static final String POPULATED_FIXTURE = "src/test/resources/facette-osrs-state-v5.json";
 
 	private static final String LOGGED_OUT_FIXTURE =
-		"src/test/resources/facette-osrs-state-v3-logged-out.json";
-
-	private static final String SCHEMA_4_POPULATED_FIXTURE =
-		"src/test/resources/facette-osrs-state-v4.json";
-
-	private static final String SCHEMA_4_LOGGED_OUT_FIXTURE =
-		"src/test/resources/facette-osrs-state-v4-logged-out.json";
-
-	private static final String[] ALL_FIXTURES = {
-		POPULATED_FIXTURE, LOGGED_OUT_FIXTURE, SCHEMA_4_POPULATED_FIXTURE, SCHEMA_4_LOGGED_OUT_FIXTURE,
-	};
+		"src/test/resources/facette-osrs-state-v5-logged-out.json";
 
 	private static final String MANIFEST = "runelite-plugin.properties";
-
-	@Test
-	public void theCommittedPopulatedFixtureIsExactlyWhatTheSerializerProduces() throws IOException
-	{
-		assertArrayEquals(
-			"src/test/resources/facette-osrs-state-v3.json no longer matches the serializer",
-			TelemetrySnapshotTest.populatedFixture().toJsonBytes(),
-			readProjectFile(POPULATED_FIXTURE));
-	}
-
-	@Test
-	public void theCommittedLoggedOutFixtureIsExactlyWhatTheSerializerProduces() throws IOException
-	{
-		assertArrayEquals(
-			"src/test/resources/facette-osrs-state-v3-logged-out.json no longer matches the"
-				+ " serializer",
-			TelemetrySnapshotTest.loggedOutFixture().toJsonBytes(),
-			readProjectFile(LOGGED_OUT_FIXTURE));
-	}
-
-	@Test
-	public void theCommittedSchemaFourFixturesAreExactlyWhatTheSerializerProduces()
-		throws IOException
-	{
-		assertArrayEquals(
-			SCHEMA_4_POPULATED_FIXTURE + " no longer matches the serializer",
-			TelemetrySnapshotTest.populatedSchema4Fixture().toJsonBytes(TelemetrySnapshot.SCHEMA_4),
-			readProjectFile(SCHEMA_4_POPULATED_FIXTURE));
-		assertArrayEquals(
-			SCHEMA_4_LOGGED_OUT_FIXTURE + " no longer matches the serializer",
-			TelemetrySnapshotTest.loggedOutFixture().toJsonBytes(TelemetrySnapshot.SCHEMA_4),
-			readProjectFile(SCHEMA_4_LOGGED_OUT_FIXTURE));
-	}
 
 	/**
 	 * The processed classpath copy has to be the same bytes too, so a consumer or a reviewer
@@ -110,27 +68,9 @@ public class TelemetrySchemaFixtureTest
 	public void bothFixturesAreOnTheTestClasspathUnchanged() throws IOException
 	{
 		assertArrayEquals(readProjectFile(POPULATED_FIXTURE),
-			readResource("/facette-osrs-state-v3.json"));
+			readResource("/facette-osrs-state-v5.json"));
 		assertArrayEquals(readProjectFile(LOGGED_OUT_FIXTURE),
-			readResource("/facette-osrs-state-v3-logged-out.json"));
-		assertArrayEquals(readProjectFile(SCHEMA_4_POPULATED_FIXTURE),
-			readResource("/facette-osrs-state-v4.json"));
-		assertArrayEquals(readProjectFile(SCHEMA_4_LOGGED_OUT_FIXTURE),
-			readResource("/facette-osrs-state-v4-logged-out.json"));
-	}
-
-	/** SCHEMA.md documents schema 4 by linking its two fixtures, and embeds neither. */
-	@Test
-	public void theSchemaDocumentLinksToBothSchemaFourFixturesInsteadOfEmbeddingThem()
-		throws IOException
-	{
-		String text = new String(readProjectFile("SCHEMA.md"), StandardCharsets.UTF_8);
-		for (String fixture : new String[]{SCHEMA_4_POPULATED_FIXTURE, SCHEMA_4_LOGGED_OUT_FIXTURE})
-		{
-			assertTrue("SCHEMA.md must link to " + fixture, text.contains(fixture));
-			assertFalse("SCHEMA.md must not embed " + fixture, text.contains(
-				new String(readProjectFile(fixture), StandardCharsets.UTF_8)));
-		}
+			readResource("/facette-osrs-state-v5-logged-out.json"));
 	}
 
 	/**
@@ -205,53 +145,17 @@ public class TelemetrySchemaFixtureTest
 			FacetteTelemetryPlugin.class.getName(), manifest.getProperty("plugins"));
 	}
 
-	/**
-	 * The fixtures are the consumer contract, so they must not contain any of the things schema 3 is
-	 * closed against, including a real account name or a filesystem path in a committed file that
-	 * people will read. Schema 3 exports an account's mode, never its identity, so the identity
-	 * markers below stay forbidden exactly as they were.
-	 */
-	@Test
-	public void neitherFixtureContainsIdentityPathOrNetworkContent() throws IOException
-	{
-		for (String path : ALL_FIXTURES)
-		{
-			String json = new String(readProjectFile(path), StandardCharsets.UTF_8);
-			for (String forbidden : new String[]{"http", "://", "C:\\", "/home/", "/Users/",
-				"USERPROFILE", ".runelite", "@", "password", "token", "accountHash"})
-			{
-				assertFalse(path + " must not contain " + forbidden, json.contains(forbidden));
-			}
-		}
-	}
-
 	@Test
 	public void bothFixturesFitInsideTheSizeCeiling() throws IOException
 	{
 		int populated = readProjectFile(POPULATED_FIXTURE).length;
 		int loggedOut = readProjectFile(LOGGED_OUT_FIXTURE).length;
 		assertTrue("populated fixture is " + populated + " bytes",
-			populated < TelemetrySnapshotWriter.MAX_SNAPSHOT_BYTES);
+			populated < ManagedExport.MAX_STATE_BYTES);
 		assertTrue("logged-out fixture is " + loggedOut + " bytes",
-			loggedOut < TelemetrySnapshotWriter.MAX_SNAPSHOT_BYTES);
+			loggedOut < ManagedExport.MAX_STATE_BYTES);
 		assertTrue("a fixture that shrank this far is probably no longer the full shape",
 			populated > 4_096);
-		assertTrue(readProjectFile(SCHEMA_4_POPULATED_FIXTURE).length
-			< TelemetrySnapshotWriter.MAX_SNAPSHOT_BYTES);
-		assertTrue(readProjectFile(SCHEMA_4_LOGGED_OUT_FIXTURE).length
-			< TelemetrySnapshotWriter.MAX_SNAPSHOT_BYTES);
-	}
-
-	@Test
-	public void theFixturesCarryNoTrailingNewlineSoTheirBytesAreTheDocumentsBytes()
-		throws IOException
-	{
-		for (String path : ALL_FIXTURES)
-		{
-			byte[] bytes = readProjectFile(path);
-			assertEquals(path + " must end with the closing brace and nothing else",
-				'}', (char) bytes[bytes.length - 1]);
-		}
 	}
 
 	// --- helpers -------------------------------------------------------------------------------

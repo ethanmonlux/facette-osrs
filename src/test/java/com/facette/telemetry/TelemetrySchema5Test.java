@@ -40,9 +40,8 @@ import static org.junit.Assert.fail;
 import org.junit.Test;
 
 /**
- * Holds the committed schema-5 state fixtures and the serializer to the same contract, measures the
- * state document's worst case against its bound, and pins that turning schema 5 on changes nothing
- * in schemas 3 and 4. The account document's own fixtures are in {@link TelemetryAccountSchemaTest}.
+ * Holds the committed state fixtures and the serializer to the same contract, and measures the state
+ * document's worst case against its bound. The account document's own fixtures are in {@link TelemetryAccountSchemaTest}.
  */
 public class TelemetrySchema5Test
 {
@@ -127,48 +126,28 @@ public class TelemetrySchema5Test
 	public void theCommittedStateFixturesAreExactlyWhatTheSerializerProduces() throws IOException
 	{
 		assertArrayEquals(READY_FIXTURE + " no longer matches the serializer",
-			readyFixture().toJsonBytes(TelemetrySnapshot.SCHEMA_5), readProjectFile(READY_FIXTURE));
+			readyFixture().toJsonBytes(), readProjectFile(READY_FIXTURE));
 		assertArrayEquals(PARTIAL_FIXTURE + " no longer matches the serializer",
-			partialFixture().toJsonBytes(TelemetrySnapshot.SCHEMA_5), readProjectFile(PARTIAL_FIXTURE));
+			partialFixture().toJsonBytes(), readProjectFile(PARTIAL_FIXTURE));
 		assertArrayEquals(LOGGED_OUT_FIXTURE + " no longer matches the serializer",
-			loggedOutFixture().toJsonBytes(TelemetrySnapshot.SCHEMA_5),
+			loggedOutFixture().toJsonBytes(),
 			readProjectFile(LOGGED_OUT_FIXTURE));
 	}
 
-	/** Turning schema 5 on must not move a byte of the legacy documents. */
 	@Test
-	public void theSchemaFiveViewLeavesSchemasThreeAndFourByteIdentical()
-	{
-		for (boolean emptyWorn : new boolean[]{false, true})
-		{
-			TelemetryState legacy = TelemetryStateSchema5Test.loggedInState(false);
-			TelemetryState withFive = TelemetryStateSchema5Test.loggedInState(true);
-			for (TelemetryState state : new TelemetryState[]{legacy, withFive})
-			{
-				TelemetryStateSchema5Test.sample(state, emptyWorn ? null
-					: TelemetryStateSchema5Test.emptyEquipment(),
-					TelemetryStateSchema5Test.emptyInventory());
-			}
-			TelemetrySnapshot a = legacy.nextSnapshot(true);
-			TelemetrySnapshot b = withFive.nextSnapshot(true);
-			assertEquals(a.toJson(TelemetrySnapshot.SCHEMA), b.toJson(TelemetrySnapshot.SCHEMA));
-			assertEquals(a.toJson(TelemetrySnapshot.SCHEMA_4), b.toJson(TelemetrySnapshot.SCHEMA_4));
-			assertEquals("only the schema-5 state carries a view", null, a.getSchema5View());
-			assertTrue(b.getSchema5View() != null);
-		}
-	}
-
-	@Test
-	public void aSnapshotWithoutSchemaFiveFieldsRefusesToSerializeAsSchemaFive()
+	public void aSnapshotWithoutAReadinessStateCannotBeBuilt()
 	{
 		try
 		{
-			TelemetrySnapshotTest.populatedFixture().toJson(TelemetrySnapshot.SCHEMA_5);
-			fail("a gated snapshot is not a schema-5 document");
+			TelemetrySnapshot.builder()
+				.envelope(TelemetrySnapshotTest.INSTANCE_ID, 0L, TelemetrySnapshotTest.EMITTED_AT)
+				.session(true, "LOGGED_IN", true, 302, 87, null)
+				.build();
+			fail("every document says how complete it is");
 		}
-		catch (IllegalStateException expected)
+		catch (NullPointerException expected)
 		{
-			// The schema-5 view is a separate snapshot.
+			assertEquals("readinessState", expected.getMessage());
 		}
 	}
 
@@ -203,24 +182,27 @@ public class TelemetrySchema5Test
 				allGroups(TelemetryGroupObservation.current(TelemetrySnapshotTest.EMITTED_AT + 5_000L)),
 				null)
 			.build();
-		String json = snapshot.toJson(TelemetrySnapshot.SCHEMA_5);
+		String json = snapshot.toJson();
 		assertFalse(json.contains(Long.toString(TelemetrySnapshotTest.EMITTED_AT + 5_000L)));
 		assertTrue(json.contains("\"observedAt\":" + TelemetrySnapshotTest.EMITTED_AT));
 	}
 
-	/** The widest schema-5 state document, against its own bound, with the same 2 KiB headroom. */
+	/** The widest state document against its bound, with 2 KiB of headroom. */
 	@Test
 	public void theLargestReachableStateDocumentFitsItsBound()
 	{
-		TelemetrySnapshot widest = TelemetrySnapshotTest.widestBuilder()
-			.slayer(Integer.MAX_VALUE, TelemetrySnapshot.SLAYER_BOSS_TASK_ID, Integer.MAX_VALUE,
-				Integer.MAX_VALUE)
+		TelemetrySnapshot.Builder widest = TelemetrySnapshotTest.widestBuilder()
 			.schema5(TelemetrySnapshotTest.repeat('C', TelemetrySnapshot.MAX_INSTANCE_ID_CHARS),
 				TelemetrySnapshot.LOADING, TelemetrySnapshot.READINESS_ITEMS,
-				allGroups(TelemetryGroupObservation.observed(9_999_999_999_999L)), Long.MAX_VALUE)
-			.build();
-		int size = widest.toJsonBytes(TelemetrySnapshot.SCHEMA_5).length;
-		assertTrue("schema-5 worst case " + size + " bytes leaves less than 2 KiB of headroom under "
+				allGroups(TelemetryGroupObservation.observed(9_999_999_999_999L)), Long.MAX_VALUE);
+		// A boss rides only on the two-digit boss task, so the widest document is whichever of the two
+		// slayer shapes is longer.
+		int widestBoss = widest.slayer(Integer.MAX_VALUE, TelemetrySnapshot.SLAYER_BOSS_TASK_ID,
+			Integer.MAX_VALUE, Integer.MAX_VALUE).build().toJsonBytes().length;
+		int widestArea = widest.slayer(Integer.MAX_VALUE, Integer.MAX_VALUE, null,
+			Integer.MAX_VALUE).build().toJsonBytes().length;
+		int size = Math.max(widestBoss, widestArea);
+		assertTrue("the worst case of " + size + " bytes leaves less than 2 KiB of headroom under "
 				+ ManagedExport.MAX_STATE_BYTES,
 			ManagedExport.MAX_STATE_BYTES - size >= 2_048);
 	}

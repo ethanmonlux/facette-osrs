@@ -38,6 +38,7 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
@@ -81,6 +82,10 @@ import net.runelite.api.gameval.InventoryID;
 import net.runelite.api.gameval.VarPlayerID;
 import net.runelite.api.gameval.VarbitID;
 import net.runelite.client.callback.ClientThread;
+import net.runelite.client.config.ConfigManager;
+import net.runelite.client.plugins.banktags.BankTagsService;
+import net.runelite.client.plugins.banktags.TagManager;
+import net.runelite.client.ui.overlay.OverlayManager;
 
 /**
  * Drives {@link FacetteTelemetryPlugin}'s real lifecycle without a game client. The client and its
@@ -127,7 +132,9 @@ public class FacetteTelemetryPluginLifecycleTest
 	 */
 	private Runnable beforePublisherHandOver;
 	private AtomicInteger instanceCounter;
+	private AtomicInteger sessionCounter;
 	private Path dataDirectory;
+	private PathSnapshotStore store;
 	private FacetteTelemetryPlugin plugin;
 
 	@Before
@@ -140,7 +147,9 @@ public class FacetteTelemetryPluginLifecycleTest
 		now = 1_770_000_000_000L;
 		elapsed = -4_000_000_000L;
 		instanceCounter = new AtomicInteger();
+		sessionCounter = new AtomicInteger();
 		dataDirectory = temporaryFolder.newFolder("facette").toPath();
+		store = new PathSnapshotStore(dataDirectory);
 
 		// Queued rather than run, which is what lets a test prove the plugin read nothing from
 		// the client before the callback it scheduled actually executed.
@@ -183,7 +192,6 @@ public class FacetteTelemetryPluginLifecycleTest
 			},
 			() -> elapsed,
 			() -> "instance-" + instanceCounter.incrementAndGet(),
-			() -> new PathSnapshotStore(dataDirectory),
 			() ->
 			{
 				if (beforePublisherHandOver != null)
@@ -195,9 +203,16 @@ public class FacetteTelemetryPluginLifecycleTest
 				ControlledPublisher publisher = new ControlledPublisher();
 				executors.add(publisher);
 				return publisher.service;
-			});
+			},
+			() -> store,
+			() -> "session-" + sessionCounter.incrementAndGet());
 		plugin.client = client;
 		plugin.clientThread = clientThread;
+		plugin.overlayManager = mock(OverlayManager.class);
+		plugin.bankTags = mock(BankTagsService.class);
+		plugin.tagManager = mock(TagManager.class);
+		plugin.configManager = mock(ConfigManager.class);
+		plugin.config = mock(FacetteCompanionConfig.class);
 	}
 
 	@After
@@ -245,13 +260,21 @@ public class FacetteTelemetryPluginLifecycleTest
 		return items;
 	}
 
+	/** Long enough after the last write for a change to be written. */
+	private void aSecondLater()
+	{
+		elapsed += 1_000_000_000L;
+	}
+
 	private void tick()
 	{
+		aSecondLater();
 		plugin.onGameTick(new GameTick());
 	}
 
 	private void gameState(GameState gameState)
 	{
+		aSecondLater();
 		GameStateChanged event = new GameStateChanged();
 		event.setGameState(gameState);
 		plugin.onGameStateChanged(event);
@@ -259,6 +282,7 @@ public class FacetteTelemetryPluginLifecycleTest
 
 	private void statChanged(Skill skill, int totalXp)
 	{
+		aSecondLater();
 		plugin.onStatChanged(new StatChanged(skill, totalXp, 1, 1));
 	}
 
@@ -270,21 +294,14 @@ public class FacetteTelemetryPluginLifecycleTest
 
 	private String snapshotOnDisk() throws IOException
 	{
-		Path target = dataDirectory.resolve(TelemetrySnapshotWriter.TARGET_FILE_NAME);
+		Path target = dataDirectory.resolve(ManagedExport.STATE_FILE_NAME);
 		assertTrue("no snapshot was written", Files.exists(target));
-		return new String(Files.readAllBytes(target), StandardCharsets.UTF_8);
-	}
-
-	private String schema4SnapshotOnDisk() throws IOException
-	{
-		Path target = dataDirectory.resolve(TelemetrySnapshotWriter.SCHEMA_4_TARGET_FILE_NAME);
-		assertTrue("no schema-4 snapshot was written", Files.exists(target));
 		return new String(Files.readAllBytes(target), StandardCharsets.UTF_8);
 	}
 
 	private boolean snapshotExists()
 	{
-		return Files.exists(dataDirectory.resolve(TelemetrySnapshotWriter.TARGET_FILE_NAME));
+		return Files.exists(dataDirectory.resolve(ManagedExport.STATE_FILE_NAME));
 	}
 
 	/**
@@ -1321,7 +1338,7 @@ public class FacetteTelemetryPluginLifecycleTest
 	// --- 12. what a live sample actually reads ------------------------------------------------
 
 	@Test
-	public void aLiveSampleWritesTheCompleteSchemaThreePlayerBlock() throws IOException
+	public void aLiveSampleWritesTheCompletePlayerBlock() throws IOException
 	{
 		logInClient();
 		wornItems[3] = new Item(1104, 1);
@@ -1333,7 +1350,7 @@ public class FacetteTelemetryPluginLifecycleTest
 		onlyExecutor().runScheduledTaskOnce();
 
 		String json = snapshotOnDisk();
-		assertEquals("3", value(json, "schema"));
+		assertEquals("5", value(json, "schema"));
 		assertEquals("true", value(json, "loggedIn"));
 		assertEquals("302", value(json, "world"));
 		assertEquals("87", value(json, "combatLevel"));
@@ -1515,13 +1532,11 @@ public class FacetteTelemetryPluginLifecycleTest
 	}
 
 	/**
-	 * A logged-in client whose local player has not resolved yet cannot produce a complete player
-	 * block, so the document must not claim one, and must not invent an empty inventory or an empty
-	 * prayer list in its place.
+	 * A logged-in client whose local player has not resolved yet is logged in and still loading. What it
+	 * could not read is null and named, never an invented level.
 	 */
 	@Test
-	public void anIncompleteLiveSampleIsReportedAsCarryingNoPlayerDataRatherThanEmptyCollections()
-		throws IOException
+	public void anIncompleteLiveSampleIsLoadingAndNamesWhatIsMissing() throws IOException
 	{
 		when(client.getGameState()).thenReturn(GameState.LOGGED_IN);
 		when(client.getWorld()).thenReturn(302);
@@ -1534,11 +1549,9 @@ public class FacetteTelemetryPluginLifecycleTest
 
 		String json = snapshotOnDisk();
 		assertEquals("\"LOGGED_IN\"", value(json, "gameState"));
-		assertEquals("false", value(json, "loggedIn"));
+		assertEquals("true", value(json, "loggedIn"));
 		assertEquals("null", value(json, "combatLevel"));
-		assertEquals("null", value(json, "activePrayers"));
-		assertEquals("null", value(json, "usedSlots"));
-		assertEquals("null", value(json, "slots"));
+		assertEquals("{\"state\":\"loading\",\"missing\":[\"combatLevel\"]}", value(json, "readiness"));
 
 		// Once the local player resolves, the very next sample completes the block.
 		when(client.getLocalPlayer()).thenReturn(localPlayer);
@@ -1577,10 +1590,10 @@ public class FacetteTelemetryPluginLifecycleTest
 	}
 
 	/**
-	 * The written document, scanned for the things schema 3 is closed against. This is the check
+	 * The written document, scanned for the things the schema is closed against. This is the check
 	 * that runs against a real file the plugin produced rather than against a hand-built one.
 	 *
-	 * {@code grandExchange} and {@code price} left this list when schema 3 began exporting the
+	 * {@code grandExchange} and {@code price} left this list when the plugin began exporting the
 	 * player's own offer slots. Everything that would identify the account, describe anyone else,
 	 * value what the player owns, or lead anywhere off the machine stays on it.
 	 */
@@ -1615,7 +1628,7 @@ public class FacetteTelemetryPluginLifecycleTest
 		plugin.shutDown();
 	}
 
-	// --- schema-3 groups -------------------------------------------------------------------
+	// --- capability groups -------------------------------------------------------------------
 
 	/**
 	 * The per-skill block covers the client's own skill enumeration exactly: one entry per member,
@@ -1701,44 +1714,28 @@ public class FacetteTelemetryPluginLifecycleTest
 		assertTrue(json, json.contains(
 			"\"account\":{\"type\":\"hardcore_ironman\",\"typeId\":3}"));
 		assertTrue(json, json.contains("\"quests\":{\"points\":231}"));
-		assertTrue(json, json.contains("\"slayer\":{\"remaining\":42,\"taskCreatureId\":494}"));
+		assertTrue(json, json.contains("\"slayer\":{\"remaining\":42,\"taskCreatureId\":494,"));
 
 		plugin.shutDown();
 	}
 
 	/**
 	 * On the boss task, the boss comes from the game's boss variable and the area from its area
-	 * variable. Both land in the schema-4 file, and the schema-3 file a reader already knows is
-	 * written in the same publication with neither of them in it.
+	 * variable.
 	 */
 	@Test
-	public void theSlayerBossAndAreaComeFromTheDocumentedVariablesAndOnlyIntoSchemaFour()
-		throws IOException
+	public void theSlayerBossAndAreaComeFromTheDocumentedVariables() throws IOException
 	{
 		logInClient();
-		when(client.getVarpValue(VarPlayerID.SLAYER_COUNT)).thenReturn(12);
-		when(client.getVarpValue(VarPlayerID.SLAYER_TARGET))
-			.thenReturn(TelemetrySnapshot.SLAYER_BOSS_TASK_ID);
-		when(client.getVarbitValue(VarbitID.SLAYER_TARGET_BOSSID)).thenReturn(23);
-		when(client.getVarpValue(VarPlayerID.SLAYER_AREA)).thenReturn(7);
+		onABossTask();
 
 		plugin.startUp();
 		runClientThreadQueue();
 		onlyExecutor().runScheduledTaskOnce();
 
-		String schema3 = snapshotOnDisk();
-		String schema4 = schema4SnapshotOnDisk();
-		assertTrue(schema3, schema3.startsWith("{\"schema\":3,"));
-		assertTrue(schema3, schema3.contains("\"slayer\":{\"remaining\":12,\"taskCreatureId\":98},"));
-		assertFalse(schema3, schema3.contains("taskBossId"));
-		assertFalse(schema3, schema3.contains("taskAreaId"));
-		assertTrue(schema4, schema4.startsWith("{\"schema\":4,"));
-		assertTrue(schema4, schema4.contains("\"slayer\":{\"remaining\":12,\"taskCreatureId\":98,"
+		String json = snapshotOnDisk();
+		assertTrue(json, json.contains("\"slayer\":{\"remaining\":12,\"taskCreatureId\":98,"
 			+ "\"taskBossId\":23,\"taskAreaId\":7},"));
-		assertEquals("one publication, one sequence number, in both files",
-			value(schema3, "seq"), value(schema4, "seq"));
-		assertEquals(value(schema3, "instanceId"), value(schema4, "instanceId"));
-		assertEquals(value(schema3, "emittedAt"), value(schema4, "emittedAt"));
 
 		plugin.shutDown();
 	}
@@ -1757,8 +1754,8 @@ public class FacetteTelemetryPluginLifecycleTest
 		runClientThreadQueue();
 		onlyExecutor().runScheduledTaskOnce();
 
-		String schema4 = schema4SnapshotOnDisk();
-		assertTrue(schema4, schema4.contains("\"slayer\":{\"remaining\":42,\"taskCreatureId\":494,"
+		String json = snapshotOnDisk();
+		assertTrue(json, json.contains("\"slayer\":{\"remaining\":42,\"taskCreatureId\":494,"
 			+ "\"taskBossId\":null,\"taskAreaId\":null},"));
 
 		plugin.shutDown();
@@ -1779,54 +1776,63 @@ public class FacetteTelemetryPluginLifecycleTest
 	}
 
 	/**
-	 * Schema 4 is written only once schema 3 has committed. A schema-3 write that fails leaves the
-	 * schema-4 file exactly as it was, so the number schema 3 then reuses is never one that schema 4
-	 * already carried with different content.
+	 * A write that fails spends no number: nothing reaches the file, and the publication that does land
+	 * carries the number the failed one had.
 	 */
 	@Test
-	public void aFailedSchemaThreeWriteLeavesSchemaFourUntouched() throws IOException
+	public void aFailedWriteDoesNotSpendItsNumber() throws IOException
 	{
 		logInClient();
-		onABossTask();
 		plugin.startUp();
 		runClientThreadQueue();
 		ControlledPublisher executor = onlyExecutor();
 		executor.runScheduledTaskOnce();
-		String firstSchema4 = schema4SnapshotOnDisk();
-		assertEquals("0", value(firstSchema4, "seq"));
+		assertEquals("0", value(snapshotOnDisk(), "seq"));
 
-		// A directory where the schema-3 file belongs makes its replacement fail.
-		Path schema3 = dataDirectory.resolve(TelemetrySnapshotWriter.TARGET_FILE_NAME);
-		Files.delete(schema3);
-		Files.createDirectory(schema3);
+		// A directory where the file belongs makes its replacement fail.
+		Path target = dataDirectory.resolve(ManagedExport.STATE_FILE_NAME);
+		Files.delete(target);
+		Files.createDirectory(target);
 		elapsed += HEARTBEAT_MILLIS * 1_000_000L;
 		now = 1_770_000_050_000L;
 		executor.runScheduledTaskOnce();
-		assertEquals("schema 4 is not written past a failed schema 3",
-			firstSchema4, schema4SnapshotOnDisk());
+		executor.runScheduledTaskOnce();
+		assertTrue("nothing reached the file", Files.isDirectory(target));
 		assertEquals(0, temporaryFilesOnDisk().length);
 
-		// The refused number is reused, by both files, for the publication that does land.
-		Files.delete(schema3);
+		Files.delete(target);
 		executor.runScheduledTaskOnce();
-		String schema3Json = snapshotOnDisk();
-		String schema4Json = schema4SnapshotOnDisk();
-		assertEquals("1", value(schema3Json, "seq"));
-		assertEquals("1", value(schema4Json, "seq"));
-		assertEquals("1770000050000", value(schema4Json, "emittedAt"));
-		assertEquals(value(schema3Json, "instanceId"), value(schema4Json, "instanceId"));
+		assertEquals("1", value(snapshotOnDisk(), "seq"));
+		assertEquals("1770000050000", value(snapshotOnDisk(), "emittedAt"));
+
+		plugin.shutDown();
+	}
+
+	/** One publication replaces one state file, once. */
+	@Test
+	public void onePublicationWritesExactlyOneStateFile() throws IOException
+	{
+		logInClient();
+		plugin.startUp();
+		runClientThreadQueue();
+		for (int publication = 1; publication <= 3; publication++)
+		{
+			onlyExecutor().runScheduledTaskOnce();
+			elapsed += HEARTBEAT_MILLIS * 1_000_000L;
+			assertEquals(publication, store.replacements.stream()
+				.filter(replacement -> replacement.contains(" -> state-")).count());
+		}
+		assertArrayEquals(new String[]{ManagedExport.STATE_FILE_NAME},
+			dataDirectory.toFile().list((directory, name) -> name.startsWith("state-")));
 
 		plugin.shutDown();
 	}
 
 	/**
-	 * A schema-4 write that fails changes nothing about schema 3. Its number is spent, the schema-4
-	 * file keeps its older document, which is what lets a reader see that schema 3 is newer, and the
-	 * next publication rewrites schema 4 under a higher number.
+	 * Finishing the task and logging out clear the boss and the area. The game leaves the last boss in its variable after the task ends, and that is not published.
 	 */
 	@Test
-	public void aFailedSchemaFourWriteLeavesSchemaThreeAndTheNextPublicationRecoversIt()
-		throws IOException
+	public void finishingTheTaskAndLoggingOutClearTheBossAndArea() throws IOException
 	{
 		logInClient();
 		onABossTask();
@@ -1834,74 +1840,21 @@ public class FacetteTelemetryPluginLifecycleTest
 		runClientThreadQueue();
 		ControlledPublisher executor = onlyExecutor();
 		executor.runScheduledTaskOnce();
-		String firstSchema4 = schema4SnapshotOnDisk();
-
-		Path schema4 = dataDirectory.resolve(TelemetrySnapshotWriter.SCHEMA_4_TARGET_FILE_NAME);
-		Files.delete(schema4);
-		Files.createDirectory(schema4);
-		elapsed += HEARTBEAT_MILLIS * 1_000_000L;
-		now = 1_770_000_050_000L;
-		executor.runScheduledTaskOnce();
-		String schema3Json = snapshotOnDisk();
-		assertEquals("schema 3 commits regardless", "1", value(schema3Json, "seq"));
-		assertEquals("1770000050000", value(schema3Json, "emittedAt"));
-		assertTrue("the schema-4 target was not touched", Files.isDirectory(schema4));
-		assertEquals(0, temporaryFilesOnDisk().length);
-
-		// Restore the schema-4 file to its last good document: same run, a lower number than
-		// schema 3. That pair is what a reader holds after the failure.
-		Files.delete(schema4);
-		Files.write(schema4, firstSchema4.getBytes(StandardCharsets.UTF_8));
-		assertEquals(value(schema3Json, "instanceId"), value(schema4SnapshotOnDisk(), "instanceId"));
-		assertTrue(Integer.parseInt(value(schema3Json, "seq"))
-			> Integer.parseInt(value(schema4SnapshotOnDisk(), "seq")));
-
-		// Nothing is due until the next change or heartbeat, and that publication repairs schema 4.
-		executor.runScheduledTaskOnce();
-		assertEquals(firstSchema4, schema4SnapshotOnDisk());
-		elapsed += HEARTBEAT_MILLIS * 1_000_000L;
-		now = 1_770_000_100_000L;
-		executor.runScheduledTaskOnce();
-		String recovered3 = snapshotOnDisk();
-		String recovered4 = schema4SnapshotOnDisk();
-		assertEquals("2", value(recovered3, "seq"));
-		assertEquals("the skipped number stays skipped", "2", value(recovered4, "seq"));
-		assertEquals(value(recovered3, "emittedAt"), value(recovered4, "emittedAt"));
-		assertTrue(recovered4, recovered4.contains("\"taskBossId\":23,\"taskAreaId\":7},"));
-
-		plugin.shutDown();
-	}
-
-	/**
-	 * Finishing the task and logging out reach the schema-4 file the same way they reach schema 3.
-	 * The game leaves the last boss in its variable after the task ends, and that is not published.
-	 */
-	@Test
-	public void finishingTheTaskAndLoggingOutClearTheBossAndAreaInSchemaFour() throws IOException
-	{
-		logInClient();
-		onABossTask();
-		plugin.startUp();
-		runClientThreadQueue();
-		ControlledPublisher executor = onlyExecutor();
-		executor.runScheduledTaskOnce();
-		assertTrue(schema4SnapshotOnDisk().contains("\"taskBossId\":23,\"taskAreaId\":7},"));
+		assertTrue(snapshotOnDisk().contains("\"taskBossId\":23,\"taskAreaId\":7},"));
 
 		when(client.getVarpValue(VarPlayerID.SLAYER_COUNT)).thenReturn(0);
 		tick();
 		elapsed += HEARTBEAT_MILLIS * 1_000_000L;
 		executor.runScheduledTaskOnce();
-		String finished = schema4SnapshotOnDisk();
+		String finished = snapshotOnDisk();
 		assertTrue(finished, finished.contains("\"taskBossId\":null,\"taskAreaId\":null},"));
-		assertEquals(value(snapshotOnDisk(), "seq"), value(finished, "seq"));
 
 		when(client.getGameState()).thenReturn(GameState.LOGIN_SCREEN);
 		gameState(GameState.LOGIN_SCREEN);
 		executor.runScheduledTaskOnce();
-		String loggedOut = schema4SnapshotOnDisk();
+		String loggedOut = snapshotOnDisk();
 		assertTrue(loggedOut, loggedOut.contains("\"slayer\":{\"remaining\":null,"
 			+ "\"taskCreatureId\":null,\"taskBossId\":null,\"taskAreaId\":null},"));
-		assertEquals(value(snapshotOnDisk(), "seq"), value(loggedOut, "seq"));
 
 		plugin.shutDown();
 	}
@@ -2066,7 +2019,7 @@ public class FacetteTelemetryPluginLifecycleTest
 		assertTrue(second, second.contains("\"grandExchange\":{\"slots\":null}"));
 		assertTrue(second, second.contains("\"quests\":\"unavailable\""));
 		assertTrue(second, second.contains("\"quests\":{\"points\":null}"));
-		// The schema-2 half is untouched by any of it.
+		// The rest is untouched by any of it.
 		assertEquals("302", value(second, "world"));
 
 		plugin.shutDown();
@@ -2090,7 +2043,7 @@ public class FacetteTelemetryPluginLifecycleTest
 
 		String json = snapshotOnDisk();
 		assertTrue(json, json.contains("\"slayer\":\"unavailable\""));
-		assertTrue(json, json.contains("\"slayer\":{\"remaining\":null,\"taskCreatureId\":null}"));
+		assertTrue(json, json.contains("\"slayer\":{\"remaining\":null,\"taskCreatureId\":null,"));
 		assertTrue("the rest of the document is unaffected", json.contains("\"loggedIn\":true"));
 		assertTrue("and every other group still answers for itself",
 			json.contains("\"quests\":\"supported\""));
@@ -2100,7 +2053,7 @@ public class FacetteTelemetryPluginLifecycleTest
 
 	/**
 	 * Publication runs on its own thread, so it can build a snapshot at any moment during a sample.
-	 * Whenever it does, the five schema-3 groups it finds must all come from one tick: this tick's
+	 * Whenever it does, the five capability groups it finds must all come from one tick: this tick's
 	 * skills beside the previous tick's task is a sample no reading ever produced, published under a
 	 * fresh {@code emittedAt} as though it had been.
 	 *
@@ -2112,18 +2065,18 @@ public class FacetteTelemetryPluginLifecycleTest
 	public void aPublicationDuringASampleNeverSeesTwoTicksAtOnce() throws Exception
 	{
 		logInClient();
-		firstSchemaThreeSample();
+		firstCapabilitySample();
 
 		plugin.startUp();
 		runClientThreadQueue();
 		ControlledPublisher executor = onlyExecutor();
 		executor.runScheduledTaskOnce();
 		assertEquals("the first sample is the one on disk", 1,
-			schemaThreeSampleShownBy(snapshotOnDisk()));
+			capabilitySampleShownBy(snapshotOnDisk()));
 
 		// Every reading moves to the second sample, and the account-mode read -- which sits between
 		// the skills and the remaining groups -- hands a publication to another thread mid-sample.
-		secondSchemaThreeSample();
+		secondCapabilitySample();
 		AtomicReference<Throwable> publisherFailure = new AtomicReference<>();
 		AtomicInteger publications = new AtomicInteger();
 		when(client.getVarbitValue(VarbitID.IRONMAN)).thenAnswer(invocation ->
@@ -2161,7 +2114,7 @@ public class FacetteTelemetryPluginLifecycleTest
 
 		String midSample = snapshotOnDisk();
 		assertEquals("a publication caught mid-sample must carry the previous whole sample",
-			1, schemaThreeSampleShownBy(midSample));
+			1, capabilitySampleShownBy(midSample));
 		assertTrue("and it is a live document, not a nulled one",
 			midSample.contains("\"loggedIn\":true"));
 
@@ -2169,7 +2122,7 @@ public class FacetteTelemetryPluginLifecycleTest
 		elapsed += HEARTBEAT_MILLIS * 1_000_000L;
 		executor.runScheduledTaskOnce();
 		assertEquals("and the interrupted sample lands whole afterwards", 2,
-			schemaThreeSampleShownBy(snapshotOnDisk()));
+			capabilitySampleShownBy(snapshotOnDisk()));
 
 		plugin.shutDown();
 	}
@@ -2178,18 +2131,18 @@ public class FacetteTelemetryPluginLifecycleTest
 
 	private static final int SECOND_ACCOUNT_TYPE_ID = 3;
 
-	/** Readings chosen so that every schema-3 group renders differently in the two samples. */
-	private void firstSchemaThreeSample()
+	/** Readings chosen so that every capability group renders differently in the two samples. */
+	private void firstCapabilitySample()
 	{
-		schemaThreeSample(FIRST_ACCOUNT_TYPE_ID, 100_000, 231, 42, 494, 170);
+		capabilitySample(FIRST_ACCOUNT_TYPE_ID, 100_000, 231, 42, 494, 170);
 	}
 
-	private void secondSchemaThreeSample()
+	private void secondCapabilitySample()
 	{
-		schemaThreeSample(SECOND_ACCOUNT_TYPE_ID, 200_000, 232, 43, 495, 171);
+		capabilitySample(SECOND_ACCOUNT_TYPE_ID, 200_000, 232, 43, 495, 171);
 	}
 
-	private void schemaThreeSample(int accountTypeId, int baseXp, int questPoints,
+	private void capabilitySample(int accountTypeId, int baseXp, int questPoints,
 		int slayerRemaining, int slayerCreatureId, int offerPrice)
 	{
 		for (Skill skill : exportedSkills())
@@ -2208,11 +2161,11 @@ public class FacetteTelemetryPluginLifecycleTest
 	}
 
 	/**
-	 * Which of the two samples a document's schema-3 groups came from. Every group is read
+	 * Which of the two samples a document's capability groups came from. Every group is read
 	 * separately and the answers must agree, so a document mixing them fails here rather than being
 	 * reported as one sample or the other.
 	 */
-	private static int schemaThreeSampleShownBy(String json)
+	private static int capabilitySampleShownBy(String json)
 	{
 		List<Integer> perGroup = Arrays.asList(
 			groupSample(json, "skills",
@@ -2223,13 +2176,13 @@ public class FacetteTelemetryPluginLifecycleTest
 				"\"account\":{\"type\":\"hardcore_ironman\",\"typeId\":3}"),
 			groupSample(json, "quests", "\"quests\":{\"points\":231}", "\"quests\":{\"points\":232}"),
 			groupSample(json, "slayer",
-				"\"slayer\":{\"remaining\":42,\"taskCreatureId\":494}",
-				"\"slayer\":{\"remaining\":43,\"taskCreatureId\":495}"),
+				"\"slayer\":{\"remaining\":42,\"taskCreatureId\":494,",
+				"\"slayer\":{\"remaining\":43,\"taskCreatureId\":495,"),
 			groupSample(json, "grandExchange", "\"price\":170", "\"price\":171"));
 
 		for (int group = 1; group < perGroup.size(); group++)
 		{
-			assertEquals("the schema-3 groups came from two different samples: " + json,
+			assertEquals("the capability groups came from two different samples: " + json,
 				perGroup.get(0), perGroup.get(group));
 		}
 		return perGroup.get(0);
@@ -2246,10 +2199,10 @@ public class FacetteTelemetryPluginLifecycleTest
 
 	/**
 	 * The whole point of the capability block, proved against a real written document: a logged-out
-	 * snapshot reports every schema-3 group unavailable and carries no value for any of them.
+	 * snapshot reports every capability group unavailable and carries no value for any of them.
 	 */
 	@Test
-	public void aLoggedOutDocumentReportsEverySchemaThreeGroupUnavailable() throws IOException
+	public void aLoggedOutDocumentReportsEveryCapabilityGroupUnavailable() throws IOException
 	{
 		logInClient();
 		giveClientReadableSkills();
@@ -2271,7 +2224,7 @@ public class FacetteTelemetryPluginLifecycleTest
 		assertTrue(json, json.contains("\"account\":{\"type\":null,\"typeId\":null}"));
 		assertTrue(json, json.contains("\"quests\":{\"points\":null}"));
 		assertTrue(json, json.contains(
-			"\"slayer\":{\"remaining\":null,\"taskCreatureId\":null}"));
+			"\"slayer\":{\"remaining\":null,\"taskCreatureId\":null,"));
 		assertTrue(json, json.contains("\"grandExchange\":{\"slots\":null}"));
 
 		plugin.shutDown();
@@ -2612,13 +2565,109 @@ public class FacetteTelemetryPluginLifecycleTest
 		onlyExecutor().runScheduledTaskOnce();
 		plugin.shutDown();
 
-		Path target = dataDirectory.resolve(TelemetrySnapshotWriter.TARGET_FILE_NAME);
+		Path target = dataDirectory.resolve(ManagedExport.STATE_FILE_NAME);
 		assertTrue(Files.exists(target));
 		assertTrue("the snapshot must live under the test's own directory",
 			target.toAbsolutePath().startsWith(temporaryFolder.getRoot().toPath().toAbsolutePath()));
 	}
 
 	// --- the controlled publisher ---------------------------------------------------------------
+
+	// --- a game that stands still ---------------------------------------------------------
+
+	/** What the publisher asked the game's own thread, which answers only when a test lets it. */
+	private final List<Runnable> questions = new ArrayList<>();
+
+	private void gameAnswers()
+	{
+		List<Runnable> pending = new ArrayList<>(questions);
+		questions.clear();
+		pending.forEach(Runnable::run);
+	}
+
+	/** One turn of the publisher, 250 ms after the one before. */
+	private void publisherTurn()
+	{
+		now += 250L;
+		elapsed += 250_000_000L;
+		onlyExecutor().runScheduledTaskOnce();
+	}
+
+	private long writtenAt() throws IOException
+	{
+		return Long.parseLong(value(snapshotOnDisk(), "emittedAt"));
+	}
+
+	/** Logged in, with a game that has answered for a while. */
+	private void startWithAnAnsweringGame() throws IOException
+	{
+		doAnswer(invocation -> questions.add(invocation.getArgument(0)))
+			.when(clientThread).invokeLater(any(Runnable.class));
+		logInClient();
+		plugin.startUp();
+		runClientThreadQueue();
+		for (int turn = 0; turn < 100; turn++)
+		{
+			publisherTurn();
+			gameAnswers();
+		}
+		assertTrue("live", now - writtenAt() <= 2_000L);
+	}
+
+	@Test
+	public void aGameThatStopsAnsweringGoesStaleAndIsWrittenAgainWhenItAnswers() throws IOException
+	{
+		startWithAnAnsweringGame();
+		long stoppedAt = now;
+		for (int turn = 0; turn < 1_000; turn++)
+		{
+			publisherTurn();
+		}
+		long last = writtenAt() - stoppedAt;
+		assertTrue("written until about ten seconds, not " + last, last > 7_000L && last <= 10_000L);
+		assertEquals("one question waits", 1, questions.size());
+
+		gameAnswers();
+		publisherTurn();
+		assertEquals("written again at the next turn", now, writtenAt());
+		assertEquals("true", value(snapshotOnDisk(), "loggedIn"));
+
+		plugin.shutDown();
+	}
+
+	@Test
+	public void nineSecondsWithoutAnAnswerChangeNothing() throws IOException
+	{
+		startWithAnAnsweringGame();
+		for (int pause = 0; pause < 20; pause++)
+		{
+			for (int turn = 0; turn < 36; turn++)
+			{
+				publisherTurn();
+				assertTrue("pause " + pause + ", turn " + turn, now - writtenAt() <= 2_000L);
+			}
+			gameAnswers();
+		}
+
+		plugin.shutDown();
+	}
+
+	@Test
+	public void theLastWriteStillComesAfterAGameThatStoodStill() throws IOException
+	{
+		startWithAnAnsweringGame();
+		for (int turn = 0; turn < 100; turn++)
+		{
+			publisherTurn();
+		}
+		assertTrue("stale", now - writtenAt() > 2_000L);
+
+		plugin.shutDown();
+		onlyExecutor().runQueuedWork();
+
+		assertEquals(now, writtenAt());
+		assertEquals("false", value(snapshotOnDisk(), "pluginActive"));
+	}
 
 	/**
 	 * A publisher executor that runs nothing on its own. Real threads would make every assertion

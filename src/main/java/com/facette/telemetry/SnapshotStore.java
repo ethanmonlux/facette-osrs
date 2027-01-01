@@ -30,7 +30,7 @@ import java.nio.file.CopyOption;
 
 /**
  * One directory the plugin may publish into, reduced to the handful of operations an atomic
- * replacement needs. Schema 5 is written through RuneLite's managed file API and its tests through
+ * replacement needs. The plugin writes through RuneLite's managed file API and its tests through
  * a temporary folder, and this is what lets one writer serve both without either side reaching
  * around the other.
  */
@@ -50,6 +50,15 @@ interface SnapshotStore
 	 * or deleted is left alone.
 	 */
 	void deleteStale(String prefix, String suffix, long cutoffMillis) throws IOException;
+
+	/**
+	 * A named file's first bytes, at most the given number. Throws when it is missing or can't be read
+	 * right now.
+	 */
+	byte[] read(String fileName, int maxBytes) throws IOException;
+
+	/** Deletes one named file, if it is there. */
+	void deleteIfExists(String fileName) throws IOException;
 
 	interface StagedFile
 	{

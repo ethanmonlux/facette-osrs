@@ -30,9 +30,10 @@ import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import net.runelite.client.callback.ClientThread;
 
 /**
- * One plugin run, and the lifecycle authority for its state, writer, publisher thread, and
+ * One plugin run, and the lifecycle authority for its state, files, publisher thread, and
  * generation. RuneLite reuses a plugin instance across disable and enable, and startup work is
  * deferred onto the client thread, so a disabled run can still have a callback pending when the next
  * run starts. Generation decides who may replace the target file: runs share a monotonic counter,
@@ -40,20 +41,24 @@ import java.util.concurrent.atomic.AtomicLong;
  */
 final class PublisherRunContext
 {
+	// About ten seconds of publisher turns.
+	private static final int TURNS_WITHOUT_THE_GAME = 40;
+
 	private final long generation;
 
 	private final AtomicLong newestGeneration;
 
 	private final TelemetryState state;
-	private final TelemetrySnapshotWriter writer;
 
-	// Schema 4's file, written after schema 3's has committed. Null for a run that writes only
-	// schema 3.
-	private final TelemetrySnapshotWriter schema4Writer;
-
-	// The run's managed directory and its schema-5 files. Null only in tests that drive a writer
-	// directly.
+	// The run's managed directory and the files it writes there.
 	private final ManagedExport managedExport;
+
+	// This run's bank list. Null only in tests that drive a run directly.
+	private volatile BankList bankList;
+
+	// This run's file of other plugins' notes. Null in tests that drive a run directly, and when the
+	// character document isn't written.
+	private volatile NotesFile notesFile;
 
 	// False once this run has been retired. Never returns to true.
 	private final AtomicBoolean current = new AtomicBoolean(true);
@@ -62,44 +67,34 @@ final class PublisherRunContext
 	// publish before then.
 	private final AtomicBoolean initialized = new AtomicBoolean(false);
 
+	// Set by the game's own thread when it answers, and taken back with each new question.
+	private final AtomicBoolean gameAnswered = new AtomicBoolean(true);
+
+	// Publisher thread only.
+	private int turnsUnanswered;
+
 	private ExecutorService executor;
 	private Future<?> publishTask;
 
 	private PublisherRunContext(long generation, AtomicLong newestGeneration,
-		TelemetryState state, TelemetrySnapshotWriter writer, TelemetrySnapshotWriter schema4Writer,
-		ManagedExport managedExport)
+		TelemetryState state, ManagedExport managedExport)
 	{
 		this.generation = generation;
 		this.newestGeneration = newestGeneration;
 		this.state = state;
-		this.writer = writer;
-		this.schema4Writer = schema4Writer;
 		this.managedExport = managedExport;
 	}
 
 	// Claiming the generation at start rather than at first publication is what stops an older run
 	// committing the moment a newer one exists.
 	static PublisherRunContext begin(AtomicLong newestGeneration, TelemetryState state,
-		TelemetrySnapshotWriter writer)
-	{
-		return begin(newestGeneration, state, writer, null);
-	}
-
-	static PublisherRunContext begin(AtomicLong newestGeneration, TelemetryState state,
-		TelemetrySnapshotWriter writer, TelemetrySnapshotWriter schema4Writer)
-	{
-		return begin(newestGeneration, state, writer, schema4Writer, null);
-	}
-
-	static PublisherRunContext begin(AtomicLong newestGeneration, TelemetryState state,
-		TelemetrySnapshotWriter writer, TelemetrySnapshotWriter schema4Writer,
 		ManagedExport managedExport)
 	{
 		Objects.requireNonNull(newestGeneration, "newestGeneration");
 		Objects.requireNonNull(state, "state");
-		Objects.requireNonNull(writer, "writer");
+		Objects.requireNonNull(managedExport, "managedExport");
 		return new PublisherRunContext(newestGeneration.incrementAndGet(), newestGeneration, state,
-			writer, schema4Writer, managedExport);
+			managedExport);
 	}
 
 	TelemetryState getState()
@@ -107,22 +102,30 @@ final class PublisherRunContext
 		return state;
 	}
 
-	TelemetrySnapshotWriter getWriter()
-	{
-		return writer;
-	}
-
-	/** Schema 4's writer, or null when this run writes only schema 3. */
-	TelemetrySnapshotWriter getSchema4Writer()
-	{
-		return schema4Writer;
-	}
-
 	// What protects the target file is commit authority, not this.
-	/** The run's managed directory and schema-5 files, or null in tests that drive a writer directly. */
 	ManagedExport getManagedExport()
 	{
 		return managedExport;
+	}
+
+	BankList getBankList()
+	{
+		return bankList;
+	}
+
+	void setBankList(BankList bankList)
+	{
+		this.bankList = bankList;
+	}
+
+	NotesFile getNotesFile()
+	{
+		return notesFile;
+	}
+
+	void setNotesFile(NotesFile notesFile)
+	{
+		this.notesFile = notesFile;
 	}
 
 	boolean isCurrent()
@@ -144,6 +147,24 @@ final class PublisherRunContext
 	void markInitialized()
 	{
 		initialized.set(true);
+	}
+
+	/**
+	 * Whether the game still runs. Each turn asks its own thread for an answer, one question at a time. It
+	 * answers at the login screen, while loading and while hopping worlds too. Publisher thread only.
+	 */
+	boolean isGameRunning(ClientThread clientThread)
+	{
+		if (gameAnswered.getAndSet(false))
+		{
+			turnsUnanswered = 0;
+			clientThread.invokeLater(() -> gameAnswered.set(true));
+		}
+		else
+		{
+			turnsUnanswered++;
+		}
+		return turnsUnanswered < TURNS_WITHOUT_THE_GAME;
 	}
 
 	/**
@@ -174,6 +195,15 @@ final class PublisherRunContext
 	synchronized void attachPublishTask(Future<?> publishTask)
 	{
 		this.publishTask = publishTask;
+	}
+
+	/** Runs something on the publisher thread soon, unless it has stopped. */
+	synchronized void runOnPublisher(Runnable work)
+	{
+		if (executor != null && current.get())
+		{
+			executor.execute(work);
+		}
 	}
 
 	synchronized boolean hasPublisher()

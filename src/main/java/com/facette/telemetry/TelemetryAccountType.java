@@ -25,7 +25,7 @@
 package com.facette.telemetry;
 
 /**
- * The account modes the client's own account-type variable distinguishes, and the names schema 3
+ * The account modes the client's own account-type variable distinguishes, and the names the state document
  * exports for them.
  *
  * The numeric reading is exported beside the name, so a mode this build has never heard of still

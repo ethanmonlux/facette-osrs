@@ -29,6 +29,9 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.FileTime;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.stream.Stream;
 import static org.junit.Assert.assertArrayEquals;
@@ -42,7 +45,7 @@ import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
 /**
- * The managed-directory writer keeps the legacy writer's guarantees: complete replacement, a size
+ * The managed-directory writer guarantees: complete replacement, a size
  * bound that refuses rather than truncates, authority checked at commit, and no temporary file left
  * behind.
  */
@@ -118,7 +121,7 @@ public class ManagedFileWriterTest
 			writer.write("{\"seq\":2}".getBytes(StandardCharsets.UTF_8), lock, () -> false);
 			fail("an unauthorized commit must not land");
 		}
-		catch (TelemetrySnapshotWriter.CommitNotAuthorizedException expected)
+		catch (ManagedFileWriter.CommitNotAuthorizedException expected)
 		{
 			// The publisher treats this as "did not reach the file".
 		}
@@ -137,7 +140,7 @@ public class ManagedFileWriterTest
 	}
 
 	@Test
-	public void sweepsOnlyItsOwnAbandonedTemporaryFilesAndOnlyOnce() throws IOException
+	public void sweepsOnlyItsOwnAbandonedTemporaryFiles() throws IOException
 	{
 		Files.createDirectories(directory);
 		Path abandoned = directory.resolve("state-v5-123.tmp");
@@ -156,6 +159,129 @@ public class ManagedFileWriterTest
 		assertFalse("an abandoned file of this writer's own is swept", Files.exists(abandoned));
 		assertTrue("a recent one may be another client's write in flight", Files.exists(recent));
 		assertTrue("another writer's file is never touched", Files.exists(otherWriters));
+	}
+
+	@Test
+	public void aRecentLeftoverIsSweptByALaterWriteOnceItPassesTheGracePeriod() throws IOException
+	{
+		AtomicLong now = new AtomicLong(NOW);
+		ManagedFileWriter writer = new ManagedFileWriter(store, "state-v5.json", 1_024, now::get);
+		Files.createDirectories(directory);
+		Path leftover = directory.resolve("state-v5-123.tmp");
+		Files.write(leftover, new byte[]{1});
+		Files.setLastModifiedTime(leftover, FileTime.fromMillis(NOW - 1_000L));
+
+		writer.write("{\"seq\":1}".getBytes(StandardCharsets.UTF_8), lock, () -> true);
+		assertTrue("too recent at the first write", Files.exists(leftover));
+
+		now.set(NOW + 30_000L);
+		writer.write("{\"seq\":2}".getBytes(StandardCharsets.UTF_8), lock, () -> true);
+		assertTrue("not looked at again before the interval", Files.exists(leftover));
+
+		now.set(NOW + ManagedFileWriter.SWEEP_INTERVAL_MILLIS);
+		writer.write("{\"seq\":3}".getBytes(StandardCharsets.UTF_8), lock, () -> true);
+		assertFalse("swept once it aged past the grace period", Files.exists(leftover));
+		assertOnlyTargetRemains("state-v5.json");
+	}
+
+	@Test
+	public void aFailedSweepIsRetriedByALaterWriteAfterTheRetryInterval() throws IOException
+	{
+		AtomicInteger sweeps = new AtomicInteger();
+		AtomicBoolean failNextSweep = new AtomicBoolean(true);
+		SnapshotStore flaky = new SnapshotStore()
+		{
+			@Override
+			public String describe(String fileName)
+			{
+				return store.describe(fileName);
+			}
+
+			@Override
+			public void createDirectories() throws IOException
+			{
+				store.createDirectories();
+			}
+
+			@Override
+			public StagedFile createTempFile(String prefix, String suffix) throws IOException
+			{
+				return store.createTempFile(prefix, suffix);
+			}
+
+			@Override
+			public void deleteStale(String prefix, String suffix, long cutoffMillis) throws IOException
+			{
+				sweeps.incrementAndGet();
+				if (failNextSweep.getAndSet(false))
+				{
+					throw new IOException("simulated listing failure");
+				}
+				store.deleteStale(prefix, suffix, cutoffMillis);
+			}
+
+			@Override
+			public byte[] read(String fileName, int maxBytes) throws IOException
+			{
+				return store.read(fileName, maxBytes);
+			}
+
+			@Override
+			public void deleteIfExists(String fileName) throws IOException
+			{
+				store.deleteIfExists(fileName);
+			}
+		};
+		AtomicLong now = new AtomicLong(NOW);
+		ManagedFileWriter writer = new ManagedFileWriter(flaky, "account-v5.json", 1_024, now::get);
+		Files.createDirectories(directory);
+		Path abandoned = directory.resolve("account-v5-123.tmp");
+		Files.write(abandoned, new byte[]{1});
+		Files.setLastModifiedTime(abandoned, FileTime.fromMillis(NOW - 120_000L));
+
+		writer.write("{}".getBytes(StandardCharsets.UTF_8), lock, () -> true);
+		assertEquals(1, sweeps.get());
+		assertTrue("the failed sweep removed nothing", Files.exists(abandoned));
+		assertTrue("the write itself still landed", Files.exists(directory.resolve("account-v5.json")));
+
+		now.set(NOW + ManagedFileWriter.FAILED_SWEEP_RETRY_MILLIS - 1L);
+		writer.write("{}".getBytes(StandardCharsets.UTF_8), lock, () -> true);
+		assertEquals("not retried on every write", 1, sweeps.get());
+
+		now.set(NOW + ManagedFileWriter.FAILED_SWEEP_RETRY_MILLIS);
+		writer.write("{}".getBytes(StandardCharsets.UTF_8), lock, () -> true);
+		assertEquals("retried after the retry interval", 2, sweeps.get());
+		assertFalse(Files.exists(abandoned));
+	}
+
+	@Test
+	public void eachDocumentsWriterSweepsOnlyItsOwnPrefixAndSparesAnotherClientsRecentFile()
+		throws IOException
+	{
+		String[] documents = {"account-v5", "character-v5", "state-v5", "notes-v1"};
+		Files.createDirectories(directory);
+		for (String document : documents)
+		{
+			Path abandoned = directory.resolve(document + "-old.tmp");
+			Path inFlight = directory.resolve(document + "-new.tmp");
+			Files.write(abandoned, new byte[]{1});
+			Files.write(inFlight, new byte[]{1});
+			Files.setLastModifiedTime(abandoned, FileTime.fromMillis(NOW - 120_000L));
+			Files.setLastModifiedTime(inFlight, FileTime.fromMillis(NOW - 1_000L));
+		}
+
+		for (int i = 0; i < documents.length; i++)
+		{
+			new ManagedFileWriter(store, documents[i] + ".json", 1_024, () -> NOW)
+				.write("{}".getBytes(StandardCharsets.UTF_8), lock, () -> true);
+			for (int j = 0; j < documents.length; j++)
+			{
+				assertEquals(documents[j] + " leftover after the " + documents[i] + " write", j > i,
+					Files.exists(directory.resolve(documents[j] + "-old.tmp")));
+				assertTrue("another client's in-flight " + documents[j] + " file is left alone",
+					Files.exists(directory.resolve(documents[j] + "-new.tmp")));
+			}
+		}
 	}
 
 	private void assertOnlyTargetRemains(String target) throws IOException

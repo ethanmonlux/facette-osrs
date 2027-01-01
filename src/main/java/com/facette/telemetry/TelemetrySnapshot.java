@@ -33,46 +33,27 @@ import java.util.List;
 import java.util.Objects;
 
 /**
- * One immutable telemetry snapshot and its canonical JSON forms, schema 3 and schema 4. Each schema is
- * closed: every field it names is exported and nothing else is.
+ * One immutable telemetry snapshot and its canonical JSON form, schema 5. The schema is closed: every
+ * field it names is exported and nothing else is.
  *
  * The JSON is written by hand rather than reflected out of this object, both to fix the key order
  * and because reflection is not permitted in a Plugin Hub plugin. Every collection is fixed-size or
  * enum-bounded and every exported string is bounded, so the document stays under the writer's size
  * limit however long the player plays.
  *
- * Schema 3 is schema 2 plus a suffix. Every schema-2 key keeps its name, its position, and its
- * meaning, and the new groups are appended after them, so a reader written against schema 2 finds
- * everything it knows exactly where it was. The new groups each answer for themselves in
- * {@code capabilities}: a group is reported supported only while it is actually carrying values, and
- * a group that could not be read is null rather than filled in with a default.
- *
- * Schema 4 is schema 3 plus two trailing keys in {@code slayer}, and is written to its own file.
- * Schema 3 is closed, and Facette's schema-3 reader refuses any key it does not know, so the boss and
- * area identifiers cannot be added to it. The schema-3 document is unchanged, byte for byte, and a
- * reader that has not moved to schema 4 never sees the new keys.
- *
- * Schema 5 is schema 4 plus a character-session identifier and three trailing keys, and is written
- * beside the other two. It is serialized from a second snapshot
- * that carries partial player data: there, a recognized character is logged in whatever containers
- * the client has provided, and each group says for itself whether it is current. The schema-3 and
- * schema-4 documents are built from the gated snapshot exactly as before.
+ * It carries partial player data: a recognized character is logged in whatever containers the client
+ * has provided, and each group says for itself whether it is current. Five of the groups also answer
+ * in {@code capabilities}: a group is reported supported only while it is actually carrying values,
+ * and a group that could not be read is null rather than filled in with a default.
  */
 final class TelemetrySnapshot
 {
-	static final int SCHEMA = 3;
-
-	// Schema 3 plus the slayer boss and area identifiers. Written beside schema 3, never instead of it.
-	static final int SCHEMA_4 = 4;
-
-	// Schema 4 plus the character session, readiness, per-group observations and the account
-	// revision. Written beside schemas 3 and 4, never instead of them.
 	static final int SCHEMA_5 = 5;
 
-	// The one account document a schema-5 snapshot can reference.
+	// The one account document a snapshot can reference.
 	static final String ACCOUNT_FILE_NAME = "account-v5.json";
 
-	// The groups a schema-5 document reports under "groups", in their document order.
+	// The groups the document reports under "groups", in their document order.
 	static final List<String> SCHEMA_5_GROUPS = Collections.unmodifiableList(Arrays.asList(
 		"vitals", "combat", "equipment", "inventory", "skills", "account", "quests", "slayer",
 		"grandExchange"));
@@ -121,7 +102,7 @@ final class TelemetrySnapshot
 
 	static final int MAX_OFFER_STATE_CHARS = 24;
 
-	// The schema-3 fact groups, in the order they appear under "capabilities" and in the order the
+	// The fact groups with a capability, in the order they appear under "capabilities" and in the order the
 	// groups themselves appear in the document. Naming them once here is what stops a group being
 	// exported without a capability entry, or given one it does not have.
 	static final List<String> CAPABILITY_GROUPS = Collections.unmodifiableList(Arrays.asList(
@@ -174,16 +155,11 @@ final class TelemetrySnapshot
 
 	private final List<TelemetryGrandExchangeSlot> grandExchangeSlots;
 
-	// Schema 5 only. Null on a snapshot that is not a schema-5 view.
 	private final String characterSessionId;
 	private final String readinessState;
 	private final List<String> readinessMissing;
 	private final List<TelemetryGroupObservation> groupObservations;
 	private final Long accountRevision;
-
-	// The schema-5 view of the same publication, attached to the gated snapshot. Null when this run
-	// writes no schema-5 file.
-	private final TelemetrySnapshot schema5View;
 
 	private TelemetrySnapshot(Builder b)
 	{
@@ -239,31 +215,13 @@ final class TelemetrySnapshot
 		this.grandExchangeSlots = copyOrNull(b.grandExchangeSlots, "grand exchange slot");
 
 		this.characterSessionId = b.characterSessionId;
-		this.readinessState = b.readinessState;
+		this.readinessState = Objects.requireNonNull(b.readinessState, "readinessState");
 		this.accountRevision = b.accountRevision;
-		this.schema5View = b.schema5View;
-		if (readinessState == null)
+		this.readinessMissing = copyReadinessMissing(b.readinessMissing);
+		this.groupObservations = copyGroupObservations(b.groupObservations, emittedAt);
+		if (accountRevision != null && accountRevision < 1)
 		{
-			if (b.readinessMissing != null || b.groupObservations != null || accountRevision != null
-				|| characterSessionId != null)
-			{
-				throw new IllegalArgumentException("schema-5 fields need a readiness state");
-			}
-			this.readinessMissing = null;
-			this.groupObservations = null;
-		}
-		else
-		{
-			this.readinessMissing = copyReadinessMissing(b.readinessMissing);
-			this.groupObservations = copyGroupObservations(b.groupObservations, emittedAt);
-			if (accountRevision != null && accountRevision < 1)
-			{
-				throw new IllegalArgumentException("an account revision starts at 1");
-			}
-		}
-		if (schema5View != null && schema5View.readinessState == null)
-		{
-			throw new IllegalArgumentException("a schema-5 view needs its schema-5 fields");
+			throw new IllegalArgumentException("an account revision starts at 1");
 		}
 
 		if (usedSlots != null || freeSlots != null)
@@ -335,12 +293,6 @@ final class TelemetrySnapshot
 		return loggedIn;
 	}
 
-	/** The schema-5 view of this publication, or null when this run writes no schema-5 file. */
-	TelemetrySnapshot getSchema5View()
-	{
-		return schema5View;
-	}
-
 	String getReadinessState()
 	{
 		return readinessState;
@@ -361,30 +313,12 @@ final class TelemetrySnapshot
 		return accountRevision;
 	}
 
-	/** The schema-3 document. Key order and key set are fixed here and are the contract Facette reads. */
+	/** The document. Key order and key set are fixed here and are the contract Facette reads. */
 	String toJson()
 	{
-		return toJson(SCHEMA);
-	}
-
-	/**
-	 * The document for one schema. The two differ in the {@code schema} value and in the two slayer
-	 * keys schema 4 appends, and in nothing else, so a schema-4 reader finds every schema-3 key where
-	 * schema 3 put it.
-	 */
-	String toJson(int schema)
-	{
-		if (schema != SCHEMA && schema != SCHEMA_4 && schema != SCHEMA_5)
-		{
-			throw new IllegalArgumentException("no such schema: " + schema);
-		}
-		if (schema == SCHEMA_5 && readinessState == null)
-		{
-			throw new IllegalStateException("this snapshot is not a schema-5 view");
-		}
 		StringBuilder sb = new StringBuilder(4_096);
 		sb.append('{');
-		num(sb, "schema", schema).append(',');
+		num(sb, "schema", SCHEMA_5).append(',');
 		str(sb, "source", SOURCE, SOURCE.length()).append(',');
 		str(sb, "instanceId", instanceId, MAX_INSTANCE_ID_CHARS).append(',');
 		num(sb, "seq", seq).append(',');
@@ -396,12 +330,8 @@ final class TelemetrySnapshot
 		bool(sb, "loggedIn", loggedIn).append(',');
 		num(sb, "world", world).append(',');
 		num(sb, "combatLevel", combatLevel).append(',');
-		num(sb, "trackingStartedAt", trackingStartedAt);
-		if (schema == SCHEMA_5)
-		{
-			sb.append(',');
-			str(sb, "characterSessionId", characterSessionId, MAX_INSTANCE_ID_CHARS);
-		}
+		num(sb, "trackingStartedAt", trackingStartedAt).append(',');
+		str(sb, "characterSessionId", characterSessionId, MAX_INSTANCE_ID_CHARS);
 		sb.append("},");
 
 		key(sb, "vitals").append('{');
@@ -442,8 +372,6 @@ final class TelemetrySnapshot
 		appendSkillGains(sb);
 		sb.append("},");
 
-		// Everything from here down is what schema 3 adds. Schema 2's keys above are untouched, so
-		// the difference between the two documents is exactly this suffix.
 		key(sb, "capabilities").append('{');
 		appendCapabilities(sb);
 		sb.append("},");
@@ -464,13 +392,9 @@ final class TelemetrySnapshot
 
 		key(sb, "slayer").append('{');
 		num(sb, "remaining", slayerRemaining).append(',');
-		num(sb, "taskCreatureId", slayerTaskCreatureId);
-		if (schema == SCHEMA_4 || schema == SCHEMA_5)
-		{
-			sb.append(',');
-			num(sb, "taskBossId", slayerTaskBossId).append(',');
-			num(sb, "taskAreaId", slayerTaskAreaId);
-		}
+		num(sb, "taskCreatureId", slayerTaskCreatureId).append(',');
+		num(sb, "taskBossId", slayerTaskBossId).append(',');
+		num(sb, "taskAreaId", slayerTaskAreaId);
 		sb.append("},");
 
 		key(sb, "grandExchange").append('{');
@@ -478,17 +402,13 @@ final class TelemetrySnapshot
 		appendGrandExchangeSlots(sb);
 		sb.append('}');
 
-		if (schema == SCHEMA_5)
-		{
-			appendSchema5Suffix(sb);
-		}
-
+		appendReadinessAndGroups(sb);
 		sb.append('}');
 		return sb.toString();
 	}
 
-	/** What schema 5 appends after the schema-4 body: readiness, the groups, the account reference. */
-	private void appendSchema5Suffix(StringBuilder sb)
+	/** The end of the document: readiness, the groups, the account reference. */
+	private void appendReadinessAndGroups(StringBuilder sb)
 	{
 		sb.append(',');
 		key(sb, "readiness").append('{');
@@ -545,7 +465,7 @@ final class TelemetrySnapshot
 	}
 
 	/**
-	 * Whether one schema-3 group is carrying values. This is the single definition of supported, and
+	 * Whether one capability group is carrying values. This is the single definition of supported, and
 	 * every group's answer is read off the same fields the serializer is about to write, so a
 	 * capability cannot claim something the document does not contain.
 	 */
@@ -573,12 +493,7 @@ final class TelemetrySnapshot
 
 	byte[] toJsonBytes()
 	{
-		return toJsonBytes(SCHEMA);
-	}
-
-	byte[] toJsonBytes(int schema)
-	{
-		return toJson(schema).getBytes(StandardCharsets.UTF_8);
+		return toJson().getBytes(StandardCharsets.UTF_8);
 	}
 
 	private StringBuilder appendPrayers(StringBuilder sb)
@@ -867,7 +782,7 @@ final class TelemetrySnapshot
 		Objects.requireNonNull(observations, "groupObservations");
 		if (observations.size() != SCHEMA_5_GROUPS.size())
 		{
-			throw new IllegalArgumentException("schema 5 reports exactly "
+			throw new IllegalArgumentException("the document reports exactly "
 				+ SCHEMA_5_GROUPS.size() + " groups, got " + observations.size());
 		}
 		List<TelemetryGroupObservation> copy = new ArrayList<>(observations.size());
@@ -985,7 +900,6 @@ final class TelemetrySnapshot
 		private List<String> readinessMissing;
 		private List<TelemetryGroupObservation> groupObservations;
 		private Long accountRevision;
-		private TelemetrySnapshot schema5View;
 
 		private Builder()
 		{
@@ -1100,7 +1014,7 @@ final class TelemetrySnapshot
 			return this;
 		}
 
-		/** The schema-5 additions. Setting them makes this snapshot a schema-5 view. */
+		/** The character session, the readiness and the groups. Every snapshot has them. */
 		Builder schema5(String characterSessionId, String readinessState,
 			List<String> readinessMissing, List<TelemetryGroupObservation> groupObservations,
 			Long accountRevision)
@@ -1110,13 +1024,6 @@ final class TelemetrySnapshot
 			this.readinessMissing = readinessMissing;
 			this.groupObservations = groupObservations;
 			this.accountRevision = accountRevision;
-			return this;
-		}
-
-		/** Attaches the schema-5 view of the same publication to the gated snapshot. */
-		Builder schema5View(TelemetrySnapshot view)
-		{
-			this.schema5View = view;
 			return this;
 		}
 

@@ -49,11 +49,11 @@ public class TelemetryStateSchema5Test
 	/** One wall clock shared by a test's states, moved by hand. */
 	private static final long[] NOW = {START};
 
-	static TelemetryState loggedInState(boolean schema5)
+	static TelemetryState loggedInState()
 	{
 		NOW[0] = START;
 		AtomicInteger sessions = new AtomicInteger();
-		TelemetryState state = new TelemetryState("instance-1", () -> NOW[0], () -> 0L, schema5, 4,
+		TelemetryState state = new TelemetryState("instance-1", () -> NOW[0], () -> 0L, 4,
 			() -> "session-" + sessions.incrementAndGet());
 		state.updateSession("LOGGED_IN", true);
 		return state;
@@ -112,7 +112,6 @@ public class TelemetryStateSchema5Test
 		state.updateTarget(null);
 		state.updateEquipment(equipment);
 		state.updateInventory(inventory);
-		state.markPlayerStateComplete();
 		state.applySchema3Sample(
 			Collections.singletonList(new TelemetrySkillState("attack", 1, 1, 0)),
 			0, 0, 0, -1, Collections.emptyList());
@@ -121,14 +120,12 @@ public class TelemetryStateSchema5Test
 
 	static TelemetrySnapshot view(TelemetryState state)
 	{
-		TelemetrySnapshot view = state.nextSnapshot(true).getSchema5View();
-		assertNotNull("a schema-5 state attaches its view", view);
-		return view;
+		return state.nextSnapshot(true);
 	}
 
 	static String json(TelemetryState state)
 	{
-		return view(state).toJson(TelemetrySnapshot.SCHEMA_5);
+		return view(state).toJson();
 	}
 
 	private static String group(String json, String name)
@@ -143,16 +140,14 @@ public class TelemetryStateSchema5Test
 	@Test
 	public void aBareIdleCharacterIsRecognizedOnItsFirstSampleWithoutEitherContainer()
 	{
-		TelemetryState state = loggedInState(true);
+		TelemetryState state = loggedInState();
 		sample(state, null, null);
 
-		TelemetrySnapshot snapshot = state.nextSnapshot(true);
-		assertFalse("schemas 3 and 4 keep their all-or-nothing rule", snapshot.isLoggedIn());
-		TelemetrySnapshot view = snapshot.getSchema5View();
-		assertTrue("schema 5 recognizes the character", view.isLoggedIn());
+		TelemetrySnapshot view = view(state);
+		assertTrue("the character is recognized", view.isLoggedIn());
 		assertEquals(TelemetrySnapshot.PARTIAL, view.getReadinessState());
 		assertEquals(Arrays.asList("equipment", "inventory"), view.getReadinessMissing());
-		String json = view.toJson(TelemetrySnapshot.SCHEMA_5);
+		String json = view.toJson();
 		assertTrue(json.contains("\"equipment\":{\"slots\":null}"));
 		assertTrue(json.contains("\"inventory\":{\"usedSlots\":null,\"freeSlots\":null,\"slots\":null}"));
 		assertEquals("\"equipment\":{\"availability\":\"not_observed\",\"observedAt\":null}",
@@ -166,13 +161,13 @@ public class TelemetryStateSchema5Test
 	@Test
 	public void aFullBackpackWithNothingWornIsRecognizedBeforeAnyEquipOrExperience()
 	{
-		TelemetryState state = loggedInState(true);
+		TelemetryState state = loggedInState();
 		sample(state, null, fullInventory());
 
 		TelemetrySnapshot view = view(state);
 		assertTrue(view.isLoggedIn());
 		assertEquals(Collections.singletonList("equipment"), view.getReadinessMissing());
-		String json = view.toJson(TelemetrySnapshot.SCHEMA_5);
+		String json = view.toJson();
 		assertTrue(json.contains("\"usedSlots\":28,\"freeSlots\":0"));
 		assertTrue(json.contains("\"xp\":{\"lastSkill\":null,\"lastDelta\":null,\"lastChangedAt\":null,\"skills\":[]}"));
 	}
@@ -180,14 +175,12 @@ public class TelemetryStateSchema5Test
 	@Test
 	public void confirmedEmptyContainersAreReadyAndEmptyRatherThanUnknown()
 	{
-		TelemetryState state = loggedInState(true);
+		TelemetryState state = loggedInState();
 		sample(state, emptyEquipment(), emptyInventory());
 
-		TelemetrySnapshot snapshot = state.nextSnapshot(true);
-		assertTrue("both containers confirmed: schemas 3 and 4 are complete too", snapshot.isLoggedIn());
-		TelemetrySnapshot view = snapshot.getSchema5View();
+		TelemetrySnapshot view = view(state);
 		assertEquals(TelemetrySnapshot.READY, view.getReadinessState());
-		String json = view.toJson(TelemetrySnapshot.SCHEMA_5);
+		String json = view.toJson();
 		assertTrue(json.contains("\"usedSlots\":0,\"freeSlots\":28"));
 		assertEquals("\"equipment\":{\"availability\":\"current\",\"observedAt\":" + START + "}",
 			group(json, "equipment"));
@@ -196,7 +189,7 @@ public class TelemetryStateSchema5Test
 	@Test
 	public void aContainerTheClientProvidesLaterIsPickedUpByTheNextIdleSample()
 	{
-		TelemetryState state = loggedInState(true);
+		TelemetryState state = loggedInState();
 		sample(state, null, fullInventory());
 		assertEquals(TelemetrySnapshot.PARTIAL, view(state).getReadinessState());
 
@@ -214,7 +207,7 @@ public class TelemetryStateSchema5Test
 	@Test
 	public void anUnchangedReadingNeitherFreshensItsObservationNorForcesAPublication()
 	{
-		TelemetryState state = loggedInState(true);
+		TelemetryState state = loggedInState();
 		sample(state, emptyEquipment(), emptyInventory());
 		state.nextSnapshot(true);
 		state.recordPublished();
@@ -230,7 +223,7 @@ public class TelemetryStateSchema5Test
 	@Test
 	public void aContainerLostAfterAReadIsRetainedAsObservedAndNeverAsCurrent()
 	{
-		TelemetryState state = loggedInState(true);
+		TelemetryState state = loggedInState();
 		sample(state, wornScimitar(), fullInventory());
 		NOW[0] = START + 600L;
 		sample(state, wornScimitar(), fullInventory());
@@ -239,7 +232,7 @@ public class TelemetryStateSchema5Test
 
 		TelemetrySnapshot view = view(state);
 		assertEquals(TelemetrySnapshot.PARTIAL, view.getReadinessState());
-		String json = view.toJson(TelemetrySnapshot.SCHEMA_5);
+		String json = view.toJson();
 		assertEquals("the last sample that actually read it",
 			"\"equipment\":{\"availability\":\"observed\",\"observedAt\":" + (START + 600L) + "}",
 			group(json, "equipment"));
@@ -249,7 +242,7 @@ public class TelemetryStateSchema5Test
 	@Test
 	public void aConfirmedEmptyContainerReplacesAnEarlierPopulatedOne()
 	{
-		TelemetryState state = loggedInState(true);
+		TelemetryState state = loggedInState();
 		sample(state, wornScimitar(), emptyInventory());
 		NOW[0] = START + 600L;
 		sample(state, emptyEquipment(), emptyInventory());
@@ -263,7 +256,7 @@ public class TelemetryStateSchema5Test
 	@Test
 	public void aCharacterWhoseLocalPlayerHasNotResolvedIsLoadingNotLoggedOut()
 	{
-		TelemetryState state = loggedInState(true);
+		TelemetryState state = loggedInState();
 		sample(state, emptyEquipment(), emptyInventory(), 0);
 
 		TelemetrySnapshot view = view(state);
@@ -275,7 +268,7 @@ public class TelemetryStateSchema5Test
 	@Test
 	public void aSampleThatDidNotCompleteDoesNotRecognizeTheCharacter()
 	{
-		TelemetryState state = loggedInState(true);
+		TelemetryState state = loggedInState();
 		state.beginSample();
 		state.endSample(false);
 
@@ -289,7 +282,7 @@ public class TelemetryStateSchema5Test
 	@Test
 	public void logoutEndsTheCharacterSessionAndTheNextLoginStartsANewOne()
 	{
-		TelemetryState state = loggedInState(true);
+		TelemetryState state = loggedInState();
 		sample(state, emptyEquipment(), emptyInventory());
 		String first = view(state).getCharacterSessionId();
 
@@ -298,7 +291,7 @@ public class TelemetryStateSchema5Test
 		assertFalse(loggedOut.isLoggedIn());
 		assertNull(loggedOut.getCharacterSessionId());
 		assertEquals(TelemetrySnapshot.LOGGED_OUT, loggedOut.getReadinessState());
-		String json = loggedOut.toJson(TelemetrySnapshot.SCHEMA_5);
+		String json = loggedOut.toJson();
 		assertTrue(json.contains("\"equipment\":{\"availability\":\"unavailable\",\"observedAt\":null}"));
 		assertTrue(json.endsWith("\"accountData\":null}"));
 
@@ -311,7 +304,7 @@ public class TelemetryStateSchema5Test
 	@Test
 	public void aWorldHopKeepsTheCharacterSessionButNotItsPlayerReadings()
 	{
-		TelemetryState state = loggedInState(true);
+		TelemetryState state = loggedInState();
 		sample(state, emptyEquipment(), emptyInventory());
 		String session = view(state).getCharacterSessionId();
 
@@ -330,7 +323,7 @@ public class TelemetryStateSchema5Test
 	@Test
 	public void aProfileChangeEndsTheCharacterSessionWithoutALogout()
 	{
-		TelemetryState state = loggedInState(true);
+		TelemetryState state = loggedInState();
 		sample(state, emptyEquipment(), emptyInventory());
 		String first = view(state).getCharacterSessionId();
 
@@ -345,20 +338,12 @@ public class TelemetryStateSchema5Test
 	@Test
 	public void theFinalInactiveSnapshotCarriesNoSessionAndNoPlayerData()
 	{
-		TelemetryState state = loggedInState(true);
+		TelemetryState state = loggedInState();
 		sample(state, emptyEquipment(), emptyInventory());
-		TelemetrySnapshot view = state.nextSnapshot(false).getSchema5View();
+		TelemetrySnapshot view = state.nextSnapshot(false);
 		assertFalse(view.isLoggedIn());
 		assertNull(view.getCharacterSessionId());
 		assertEquals(TelemetrySnapshot.INACTIVE, view.getReadinessState());
-		assertTrue(view.toJson(TelemetrySnapshot.SCHEMA_5).contains("\"pluginActive\":false"));
-	}
-
-	@Test
-	public void aStateWithoutSchemaFiveAttachesNoView()
-	{
-		TelemetryState state = loggedInState(false);
-		sample(state, null, fullInventory());
-		assertNull(state.nextSnapshot(true).getSchema5View());
+		assertTrue(view.toJson().contains("\"pluginActive\":false"));
 	}
 }

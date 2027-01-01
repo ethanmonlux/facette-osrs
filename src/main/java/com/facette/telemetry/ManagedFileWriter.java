@@ -49,6 +49,12 @@ final class ManagedFileWriter
 	// Well above the publish interval, so a second client's in-flight file is never deleted.
 	private static final long STALE_TEMP_AGE_MILLIS = 60_000L;
 
+	// How often a later write looks again, so a leftover that was still inside the grace period at
+	// the last look is removed once it ages past it. A sweep that failed is retried after the shorter
+	// interval rather than on every write.
+	static final long SWEEP_INTERVAL_MILLIS = STALE_TEMP_AGE_MILLIS;
+	static final long FAILED_SWEEP_RETRY_MILLIS = 10_000L;
+
 	static final class DocumentTooLargeException extends IOException
 	{
 		private static final long serialVersionUID = 1L;
@@ -60,12 +66,27 @@ final class ManagedFileWriter
 		}
 	}
 
+	/**
+	 * A newer plugin run started before this publication reached its commit point. The publication is
+	 * abandoned rather than landing stale.
+	 */
+	static final class CommitNotAuthorizedException extends IOException
+	{
+		private static final long serialVersionUID = 1L;
+
+		CommitNotAuthorizedException(String target)
+		{
+			super("refusing to replace " + target + ": a newer plugin run has started");
+		}
+	}
+
 	private final SnapshotStore store;
 	private final String fileName;
 	private final String tempPrefix;
 	private final int maxBytes;
 	private final LongSupplier clock;
-	private boolean sweptStaleTemporaryFiles;
+	private boolean sweepAttempted;
+	private long nextSweepAtMillis;
 
 	ManagedFileWriter(SnapshotStore store, String fileName, int maxBytes, LongSupplier clock)
 	{
@@ -110,7 +131,7 @@ final class ManagedFileWriter
 		}
 
 		store.createDirectories();
-		sweepStaleTemporaryFilesOnce();
+		sweepStaleTemporaryFilesWhenDue();
 		SnapshotStore.StagedFile temp = store.createTempFile(tempPrefix, TEMP_SUFFIX);
 		try
 		{
@@ -131,8 +152,7 @@ final class ManagedFileWriter
 				{
 					// One exception for every file, so the publisher treats any overtaken write
 					// as "did not reach the file".
-					throw new TelemetrySnapshotWriter.CommitNotAuthorizedException(
-						store.describe(fileName));
+					throw new CommitNotAuthorizedException(store.describe(fileName));
 				}
 				replaceTarget(temp);
 			}
@@ -164,20 +184,31 @@ final class ManagedFileWriter
 		}
 	}
 
-	private void sweepStaleTemporaryFilesOnce()
+	/**
+	 * Removes this writer's own temporary files that a killed client left behind. Runs on the first
+	 * write and again on later writes once the interval has passed, so a leftover that was too recent
+	 * to remove at one look (it may be another client's write in flight) is removed at a later one.
+	 * Cleanup counts as done only when the scan completed; a failed one is retried.
+	 */
+	private void sweepStaleTemporaryFilesWhenDue()
 	{
-		if (sweptStaleTemporaryFiles)
+		long now = clock.getAsLong();
+		// A clock that jumped backwards counts as due rather than postponing the sweep.
+		if (sweepAttempted && now < nextSweepAtMillis
+			&& nextSweepAtMillis - now <= SWEEP_INTERVAL_MILLIS)
 		{
 			return;
 		}
-		sweptStaleTemporaryFiles = true;
+		sweepAttempted = true;
 		try
 		{
-			store.deleteStale(tempPrefix, TEMP_SUFFIX, clock.getAsLong() - STALE_TEMP_AGE_MILLIS);
+			store.deleteStale(tempPrefix, TEMP_SUFFIX, now - STALE_TEMP_AGE_MILLIS);
+			nextSweepAtMillis = now + SWEEP_INTERVAL_MILLIS;
 		}
-		catch (IOException e)
+		catch (IOException | RuntimeException e)
 		{
-			// Not worth failing a publication over.
+			// Not worth failing a publication over; look again sooner.
+			nextSweepAtMillis = now + FAILED_SWEEP_RETRY_MILLIS;
 		}
 	}
 }

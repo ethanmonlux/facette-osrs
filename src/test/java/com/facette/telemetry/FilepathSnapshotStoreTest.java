@@ -73,13 +73,13 @@ public class FilepathSnapshotStoreTest
 	@Test
 	public void createsTheDirectoryAndReplacesTheFileWhole() throws IOException
 	{
-		ManagedFileWriter writer = new ManagedFileWriter(store, "state-v3.json", 1_024, () -> NOW);
+		ManagedFileWriter writer = new ManagedFileWriter(store, "state-v5.json", 1_024, () -> NOW);
 		assertFalse(Files.exists(directory));
 		write(writer, "{\"first\":true}");
 		write(writer, "{\"second\":true}");
 
 		assertArrayEquals("{\"second\":true}".getBytes(StandardCharsets.UTF_8),
-			Files.readAllBytes(directory.resolve("state-v3.json")));
+			Files.readAllBytes(directory.resolve("state-v5.json")));
 		try (java.util.stream.Stream<Path> files = Files.list(directory))
 		{
 			assertTrue("no temporary file is left", files.noneMatch(p -> p.toString().endsWith(".tmp")));
@@ -90,8 +90,8 @@ public class FilepathSnapshotStoreTest
 	public void sweepsOnlyTheWritersOwnAbandonedTemporaryFiles() throws IOException
 	{
 		Files.createDirectories(directory);
-		Path abandoned = directory.resolve("state-v4-123.tmp");
-		Path otherWriter = directory.resolve("state-v3-456.tmp");
+		Path abandoned = directory.resolve("state-v5-123.tmp");
+		Path otherWriter = directory.resolve("account-v5-456.tmp");
 		Path neighbour = directory.resolve("state-v2.json");
 		for (Path path : new Path[]{abandoned, otherWriter, neighbour})
 		{
@@ -99,11 +99,11 @@ public class FilepathSnapshotStoreTest
 			Files.setLastModifiedTime(path, FileTime.fromMillis(NOW - 600_000L));
 		}
 
-		write(new ManagedFileWriter(store, "state-v4.json", 1_024, () -> NOW), "{}");
+		write(new ManagedFileWriter(store, "state-v5.json", 1_024, () -> NOW), "{}");
 
 		assertFalse("its own abandoned file is swept", Files.exists(abandoned));
 		assertTrue("another writer's file is not its to sweep", Files.exists(otherWriter));
-		assertTrue("an earlier schema's file is left alone", Files.exists(neighbour));
-		assertTrue(Files.exists(directory.resolve("state-v4.json")));
+		assertTrue("a file that is not its own is left alone", Files.exists(neighbour));
+		assertTrue(Files.exists(directory.resolve("state-v5.json")));
 	}
 }

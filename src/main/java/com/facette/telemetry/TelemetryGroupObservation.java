@@ -27,7 +27,7 @@ package com.facette.telemetry;
 import java.util.Objects;
 
 /**
- * One schema-5 group's availability and the time of the observation it carries. Immutable. The
+ * One group's availability and the time of the observation it carries. Immutable. The
  * availability names are the closed set SCHEMA.md documents; nothing else is ever exported.
  */
 final class TelemetryGroupObservation

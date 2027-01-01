@@ -39,7 +39,7 @@ import java.util.List;
  * RuneLite's managed file API instead; this stands in for it so the writer's rules can be exercised
  * against a real filesystem without touching the user's RuneLite directory.
  */
-final class PathSnapshotStore implements SnapshotStore
+class PathSnapshotStore implements SnapshotStore
 {
 	private final Path directory;
 
@@ -49,11 +49,17 @@ final class PathSnapshotStore implements SnapshotStore
 	/** The options of every replacement attempted, in order, including refused or failed ones. */
 	final List<List<CopyOption>> replaceOptions = new ArrayList<>();
 
+	/** The name of every file read or looked for, in order. */
+	final List<String> reads = new ArrayList<>();
+
 	/** When set, the next atomic replacement fails as unsupported, once. */
 	boolean refuseNextAtomicMove;
 
 	/** When set, the next replacement fails with this, once. */
 	IOException failNextReplace;
+
+	/** While set, every deletion of a named file fails with this. */
+	IOException failDeletes;
 
 	PathSnapshotStore(Path directory)
 	{
@@ -122,12 +128,35 @@ final class PathSnapshotStore implements SnapshotStore
 	}
 
 	@Override
+	public byte[] read(String fileName, int maxBytes) throws IOException
+	{
+		reads.add(fileName);
+		byte[] all = Files.readAllBytes(directory.resolve(fileName));
+		return java.util.Arrays.copyOf(all, Math.min(all.length, maxBytes));
+	}
+
+	@Override
+	public void deleteIfExists(String fileName) throws IOException
+	{
+		if (failDeletes != null)
+		{
+			throw failDeletes;
+		}
+		Files.deleteIfExists(directory.resolve(fileName));
+	}
+
+	@Override
 	public void deleteStale(String prefix, String suffix, long cutoffMillis) throws IOException
 	{
-		try (DirectoryStream<Path> entries = Files.newDirectoryStream(directory, prefix + "*" + suffix))
+		try (DirectoryStream<Path> entries = Files.newDirectoryStream(directory))
 		{
 			for (Path entry : entries)
 			{
+				String name = entry.getFileName().toString();
+				if (!name.startsWith(prefix) || !name.endsWith(suffix))
+				{
+					continue;
+				}
 				if (Files.getLastModifiedTime(entry).toMillis() < cutoffMillis)
 				{
 					Files.deleteIfExists(entry);

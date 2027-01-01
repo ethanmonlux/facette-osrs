@@ -33,7 +33,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
-import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
@@ -42,13 +41,10 @@ import static org.junit.Assert.fail;
 import org.junit.Test;
 
 /**
- * Pins the exported schema-3 document: its exact keys, its key order at every level, its shape while
+ * Pins the exported state document: its exact keys, its key order at every level, its shape while
  * logged out, its capability answers, its size ceiling, and the absence of anything outside the
- * schema.
- *
- * {@link #populatedFixture()} and {@link #loggedOutFixture()} are the single definition of what
- * schema 3 looks like, and {@code TelemetrySchemaFixtureTest} checks the committed files against
- * them, so the schema exists in one place.
+ * schema. The canonical documents are in {@link TelemetrySchema5Test}, which checks the committed
+ * samples against them byte for byte.
  */
 public class TelemetrySnapshotTest
 {
@@ -56,42 +52,36 @@ public class TelemetrySnapshotTest
 
 	static final long EMITTED_AT = 1_770_000_000_000L;
 
-	/**
-	 * Schema 2's eleven keys in their original order, then schema 3's six appended after them. The
-	 * split is written out rather than merged, because "schema 3 is schema 2 plus a suffix" is the
-	 * compatibility promise and this is where it is enforced.
-	 */
-	private static final List<String> SCHEMA_TWO_TOP_LEVEL_KEYS = Arrays.asList(
+	private static final List<String> TOP_LEVEL_KEYS = Arrays.asList(
 		"schema", "source", "instanceId", "seq", "emittedAt",
-		"session", "vitals", "combat", "equipment", "inventory", "xp");
+		"session", "vitals", "combat", "equipment", "inventory", "xp",
+		"capabilities", "skills", "account", "quests", "slayer", "grandExchange",
+		"readiness", "groups", "accountData");
 
-	private static final List<String> SCHEMA_THREE_TOP_LEVEL_KEYS = Arrays.asList(
-		"capabilities", "skills", "account", "quests", "slayer", "grandExchange");
-
-	private static final List<String> AUTHORIZED_TOP_LEVEL_KEYS = concat(
-		SCHEMA_TWO_TOP_LEVEL_KEYS, SCHEMA_THREE_TOP_LEVEL_KEYS);
-
-	private static final List<String> SCHEMA_TWO_SECOND_LEVEL_KEYS = Arrays.asList(
+	// Everything but the account reference, which is an object only while there is one.
+	private static final List<String> SECOND_LEVEL_KEYS = concat(concat(concat(Arrays.asList(
 		"pluginActive", "gameState", "loggedIn", "world", "combatLevel", "trackingStartedAt",
+		"characterSessionId",
 		"hitpointsCurrent", "hitpointsBase", "prayerCurrent", "prayerBase", "runEnergyPercent",
 		"specialAttackPercent", "weightKg",
 		"attackStyle", "activePrayers", "target",
 		"slots",
 		"usedSlots", "freeSlots", "slots",
-		"lastSkill", "lastDelta", "lastChangedAt", "skills");
-
-	private static final List<String> SCHEMA_THREE_SECOND_LEVEL_KEYS = concat(
+		"lastSkill", "lastDelta", "lastChangedAt", "skills"),
 		// capabilities: one entry per group, named by the group itself
-		TelemetrySnapshot.CAPABILITY_GROUPS,
+		TelemetrySnapshot.CAPABILITY_GROUPS),
 		Arrays.asList(
 			"entries",
 			"type", "typeId",
 			"points",
-			"remaining", "taskCreatureId",
-			"slots"));
+			"remaining", "taskCreatureId", "taskBossId", "taskAreaId",
+			"slots",
+			"state", "missing")),
+		TelemetrySnapshot.SCHEMA_5_GROUPS);
 
-	private static final List<String> AUTHORIZED_SECOND_LEVEL_KEYS = concat(
-		SCHEMA_TWO_SECOND_LEVEL_KEYS, SCHEMA_THREE_SECOND_LEVEL_KEYS);
+	private static final List<String> ACCOUNT_REFERENCE_KEYS = Arrays.asList("file", "revision");
+
+	private static final List<String> GROUP_KEYS = Arrays.asList("availability", "observedAt");
 
 	private static final List<String> TARGET_KEYS = Arrays.asList(
 		"kind", "id", "name", "combatLevel", "healthRatio", "healthScale", "dead");
@@ -109,12 +99,12 @@ public class TelemetrySnapshotTest
 		"slot", "state", "itemId", "price", "totalQuantity", "quantityTransacted", "spent");
 
 	/**
-	 * Key names that must never appear in the document. Schema 3 exports no account identity,
+	 * Key names that must never appear in the document. It exports no account identity,
 	 * credential, chat, social, bank, collection, valuation, location, network, or control data, and
 	 * no player target.
 	 *
-	 * Three names schema 2 refused are no longer on this list, because schema 3 exports exactly the
-	 * bounded facts they named and nothing adjacent to them: {@code account} is the account's mode
+	 * Three names are not on this list, because the document exports exactly the bounded facts they
+	 * name and nothing adjacent to them: {@code account} is the account's mode
 	 * and never its identity, {@code grandExchange} is the player's own open offer slots and never a
 	 * price guide or a market, and {@code price} is an offer's own asking price. The identity names
 	 * beside {@code account} all stay forbidden, and {@code price} is separately pinned below to the
@@ -154,32 +144,24 @@ public class TelemetrySnapshotTest
 
 	// --- the canonical documents ------------------------------------------------------------
 
-	/**
-	 * The populated canonical document: every exported field present, both the occupied and the
-	 * empty item shape, a target, active prayers, and session experience in more than one skill.
-	 * Every value is obviously synthetic, and no real account, character, item, NPC, filesystem
-	 * path, or copied game material appears.
-	 */
-	static TelemetrySnapshot populatedFixture()
-	{
-		return populatedFixtureBuilder().build();
-	}
-
-	/**
-	 * The populated schema-4 canonical document: the populated document on a boss task, so the boss
-	 * identifier is carried. A boss task carries no area, so {@code taskAreaId} is null here; the
-	 * area's carried shape is pinned by the tests below. The boss identifier is synthetic.
-	 */
-	static TelemetrySnapshot populatedSchema4Fixture()
-	{
-		return populatedFixtureBuilder()
-			.slayer(12, TelemetrySnapshot.SLAYER_BOSS_TASK_ID, 23, null)
-			.build();
-	}
-
-	static TelemetrySnapshot.Builder populatedFixtureBuilder()
+	/** A snapshot with nothing in it, which says so. */
+	private static TelemetrySnapshot.Builder snapshotBuilder()
 	{
 		return TelemetrySnapshot.builder()
+			.schema5(null, TelemetrySnapshot.LOGGED_OUT, Collections.emptyList(),
+				TelemetrySchema5Test.allGroups(TelemetryGroupObservation.NONE_UNAVAILABLE), null);
+	}
+
+	/**
+	 * The populated document: every exported field present, both the occupied and the
+	 * empty item shape, a target, active prayers, and session experience in more than one skill.
+	 * Every value is obviously synthetic, and no real account, character, item, NPC, filesystem
+	 * path, or copied game material appears. {@link TelemetrySchema5Test#readyFixture()} is the
+	 * committed one.
+	 */
+	static TelemetrySnapshot.Builder populatedFixtureBuilder()
+	{
+		return snapshotBuilder()
 			.envelope(INSTANCE_ID, 7L, EMITTED_AT)
 			.session(true, "LOGGED_IN", true, 302, 87, 1_769_999_940_000L)
 			.vitals(73, 75, 40, 52, 88, 65, 12)
@@ -198,30 +180,6 @@ public class TelemetrySnapshotTest
 			.quests(231)
 			.slayer(42, 494)
 			.grandExchange(fixtureGrandExchangeSlots());
-	}
-
-	/**
-	 * The logged-out canonical document: the complete schema-3 shape with every player-derived
-	 * value nulled, which is what a reader sees whenever the snapshot carries no valid player
-	 * data. Every schema-3 group reports itself unavailable here, which is the shape a reader has
-	 * to handle and so the shape a fixture has to show.
-	 */
-	static TelemetrySnapshot loggedOutFixture()
-	{
-		return TelemetrySnapshot.builder()
-			.envelope(INSTANCE_ID, 42L, EMITTED_AT)
-			.session(true, "LOGIN_SCREEN", false, null, null, null)
-			.vitals(null, null, null, null, null, null, null)
-			.combat(null, null, null)
-			.equipment(null)
-			.inventory(null, null, null)
-			.xp(null, null, null, null)
-			.skills(null)
-			.account(null)
-			.quests(null)
-			.slayer(null, null)
-			.grandExchange(null)
-			.build();
 	}
 
 	/**
@@ -326,139 +284,33 @@ public class TelemetrySnapshotTest
 		return slots;
 	}
 
-	// --- exact documents ---------------------------------------------------------------------
-
-	@Test
-	public void populatedSnapshotSerializesToTheExactSchemaThreeDocument()
-	{
-		assertEquals(
-			"{\"schema\":3,\"source\":\"runelite\",\"instanceId\":\""
-				+ INSTANCE_ID
-				+ "\",\"seq\":7,\"emittedAt\":1770000000000,\"session\":{\"pluginActive\":true,\"gameState\":\"LOGGED_IN\","
-				+ "\"loggedIn\":true,\"world\":302,\"combatLevel\":87,\"trackingStartedAt\":1769999940000},"
-				+ "\"vitals\":{\"hitpointsCurrent\":73,\"hitpointsBase\":75,\"prayerCurrent\":40,"
-				+ "\"prayerBase\":52,\"runEnergyPercent\":88,\"specialAttackPercent\":65,\"weightKg\":12},"
-				+ "\"combat\":{\"attackStyle\":\"accurate\",\"activePrayers\":[\"protect_from_melee\","
-				+ "\"piety\"],\"target\":{\"kind\":\"npc\",\"id\":4001,\"name\":\"Sample target dummy\","
-				+ "\"combatLevel\":21,\"healthRatio\":18,\"healthScale\":30,\"dead\":false}},\"equipment\":{\"slots\":[{\"slot\":\"head\","
-				+ "\"itemId\":1101,\"quantity\":1,\"name\":\"Sample helm\"},{\"slot\":\"cape\",\"itemId\":1102,"
-				+ "\"quantity\":1,\"name\":\"Sample cape\"},{\"slot\":\"amulet\",\"itemId\":1103,\"quantity\":1,"
-				+ "\"name\":\"Sample amulet\"},{\"slot\":\"weapon\",\"itemId\":1104,\"quantity\":1,\"name\":\"Sample blade\"},"
-				+ "{\"slot\":\"body\",\"itemId\":1105,\"quantity\":1,\"name\":\"Sample platebody\"},{\"slot\":\"shield\","
-				+ "\"itemId\":null,\"quantity\":null,\"name\":null},{\"slot\":\"legs\",\"itemId\":1107,"
-				+ "\"quantity\":1,\"name\":\"Sample platelegs\"},{\"slot\":\"gloves\",\"itemId\":1108,"
-				+ "\"quantity\":1,\"name\":\"Sample gloves\"},{\"slot\":\"boots\",\"itemId\":1109,\"quantity\":1,"
-				+ "\"name\":\"Sample boots\"},{\"slot\":\"ring\",\"itemId\":null,\"quantity\":null,\"name\":null},"
-				+ "{\"slot\":\"ammo\",\"itemId\":1111,\"quantity\":350,\"name\":\"Sample bolts\"}]},\"inventory\":{\"usedSlots\":12,"
-				+ "\"freeSlots\":16,\"slots\":[{\"slot\":0,\"itemId\":2001,\"quantity\":1,\"name\":\"Sample pickaxe\"},"
-				+ "{\"slot\":1,\"itemId\":2002,\"quantity\":1,\"name\":\"Sample hatchet\"},{\"slot\":2,"
-				+ "\"itemId\":2003,\"quantity\":4,\"name\":\"Sample loaf\"},{\"slot\":3,\"itemId\":2004,"
-				+ "\"quantity\":1500,\"name\":\"Sample coin pile\"},{\"slot\":4,\"itemId\":2005,\"quantity\":3,"
-				+ "\"name\":\"Sample potion\"},{\"slot\":5,\"itemId\":2006,\"quantity\":1,\"name\":\"Sample teleport tablet\"},"
-				+ "{\"slot\":6,\"itemId\":2007,\"quantity\":27,\"name\":\"Sample logs\"},{\"slot\":7,"
-				+ "\"itemId\":2008,\"quantity\":12,\"name\":\"Sample ore\"},{\"slot\":8,\"itemId\":2009,"
-				+ "\"quantity\":1,\"name\":\"Sample gem\"},{\"slot\":9,\"itemId\":2010,\"quantity\":6,"
-				+ "\"name\":\"Sample herb\"},{\"slot\":10,\"itemId\":2011,\"quantity\":2,\"name\":\"Sample plank\"},"
-				+ "{\"slot\":11,\"itemId\":2012,\"quantity\":1,\"name\":\"Sample seed pouch\"},{\"slot\":12,"
-				+ "\"itemId\":null,\"quantity\":null,\"name\":null},{\"slot\":13,\"itemId\":null,\"quantity\":null,"
-				+ "\"name\":null},{\"slot\":14,\"itemId\":null,\"quantity\":null,\"name\":null},{\"slot\":15,"
-				+ "\"itemId\":null,\"quantity\":null,\"name\":null},{\"slot\":16,\"itemId\":null,\"quantity\":null,"
-				+ "\"name\":null},{\"slot\":17,\"itemId\":null,\"quantity\":null,\"name\":null},{\"slot\":18,"
-				+ "\"itemId\":null,\"quantity\":null,\"name\":null},{\"slot\":19,\"itemId\":null,\"quantity\":null,"
-				+ "\"name\":null},{\"slot\":20,\"itemId\":null,\"quantity\":null,\"name\":null},{\"slot\":21,"
-				+ "\"itemId\":null,\"quantity\":null,\"name\":null},{\"slot\":22,\"itemId\":null,\"quantity\":null,"
-				+ "\"name\":null},{\"slot\":23,\"itemId\":null,\"quantity\":null,\"name\":null},{\"slot\":24,"
-				+ "\"itemId\":null,\"quantity\":null,\"name\":null},{\"slot\":25,\"itemId\":null,\"quantity\":null,"
-				+ "\"name\":null},{\"slot\":26,\"itemId\":null,\"quantity\":null,\"name\":null},{\"slot\":27,"
-				+ "\"itemId\":null,\"quantity\":null,\"name\":null}]},\"xp\":{\"lastSkill\":\"woodcutting\","
-				+ "\"lastDelta\":65,\"lastChangedAt\":1769999998000,\"skills\":[{\"skill\":\"attack\","
-				+ "\"gained\":240,\"lastDelta\":40,\"lastChangedAt\":1769999990000},{\"skill\":\"woodcutting\","
-				+ "\"gained\":130,\"lastDelta\":65,\"lastChangedAt\":1769999998000},{\"skill\":\"fishing\","
-				+ "\"gained\":90,\"lastDelta\":30,\"lastChangedAt\":1769999995000}]},\"capabilities\":{\"skills\":\"supported\","
-				+ "\"account\":\"supported\",\"quests\":\"supported\",\"slayer\":\"supported\",\"grandExchange\":\"supported\"},"
-				+ "\"skills\":{\"entries\":[{\"skill\":\"attack\",\"level\":70,\"boostedLevel\":74,\"xp\":737627},"
-				+ "{\"skill\":\"defence\",\"level\":70,\"boostedLevel\":70,\"xp\":737627},{\"skill\":\"strength\","
-				+ "\"level\":72,\"boostedLevel\":79,\"xp\":992895},{\"skill\":\"hitpoints\",\"level\":75,"
-				+ "\"boostedLevel\":73,\"xp\":1210421},{\"skill\":\"ranged\",\"level\":61,\"boostedLevel\":61,"
-				+ "\"xp\":320000},{\"skill\":\"prayer\",\"level\":52,\"boostedLevel\":40,\"xp\":131000},"
-				+ "{\"skill\":\"magic\",\"level\":75,\"boostedLevel\":75,\"xp\":1210421},{\"skill\":\"cooking\","
-				+ "\"level\":68,\"boostedLevel\":68,\"xp\":645000},{\"skill\":\"woodcutting\",\"level\":80,"
-				+ "\"boostedLevel\":80,\"xp\":1986068},{\"skill\":\"fletching\",\"level\":55,\"boostedLevel\":55,"
-				+ "\"xp\":170000},{\"skill\":\"fishing\",\"level\":66,\"boostedLevel\":66,\"xp\":510000},"
-				+ "{\"skill\":\"firemaking\",\"level\":61,\"boostedLevel\":61,\"xp\":320000},{\"skill\":\"crafting\","
-				+ "\"level\":54,\"boostedLevel\":54,\"xp\":155000},{\"skill\":\"smithing\",\"level\":50,"
-				+ "\"boostedLevel\":50,\"xp\":101333},{\"skill\":\"mining\",\"level\":62,\"boostedLevel\":62,"
-				+ "\"xp\":350000},{\"skill\":\"herblore\",\"level\":43,\"boostedLevel\":43,\"xp\":51000},"
-				+ "{\"skill\":\"agility\",\"level\":58,\"boostedLevel\":58,\"xp\":240000},{\"skill\":\"thieving\","
-				+ "\"level\":49,\"boostedLevel\":49,\"xp\":92000},{\"skill\":\"slayer\",\"level\":63,"
-				+ "\"boostedLevel\":63,\"xp\":380000},{\"skill\":\"farming\",\"level\":45,\"boostedLevel\":45,"
-				+ "\"xp\":61500},{\"skill\":\"runecraft\",\"level\":42,\"boostedLevel\":42,\"xp\":46000},"
-				+ "{\"skill\":\"hunter\",\"level\":40,\"boostedLevel\":40,\"xp\":37224},{\"skill\":\"construction\","
-				+ "\"level\":99,\"boostedLevel\":99,\"xp\":13034431},{\"skill\":\"sailing\",\"level\":1,"
-				+ "\"boostedLevel\":1,\"xp\":0}]},\"account\":{\"type\":\"normal\",\"typeId\":0},\"quests\":{\"points\":231},"
-				+ "\"slayer\":{\"remaining\":42,\"taskCreatureId\":494},\"grandExchange\":{\"slots\":[{\"slot\":0,"
-				+ "\"state\":\"buying\",\"itemId\":3001,\"price\":170,\"totalQuantity\":1000,\"quantityTransacted\":250,"
-				+ "\"spent\":42500},{\"slot\":1,\"state\":\"selling\",\"itemId\":3002,\"price\":4800,"
-				+ "\"totalQuantity\":24,\"quantityTransacted\":24,\"spent\":115200},{\"slot\":2,\"state\":\"cancelled_buy\","
-				+ "\"itemId\":3003,\"price\":96,\"totalQuantity\":500,\"quantityTransacted\":120,"
-				+ "\"spent\":11520},{\"slot\":3,\"state\":\"empty\",\"itemId\":null,\"price\":null,\"totalQuantity\":null,"
-				+ "\"quantityTransacted\":null,\"spent\":null},{\"slot\":4,\"state\":\"empty\",\"itemId\":null,"
-				+ "\"price\":null,\"totalQuantity\":null,\"quantityTransacted\":null,\"spent\":null},"
-				+ "{\"slot\":5,\"state\":\"empty\",\"itemId\":null,\"price\":null,\"totalQuantity\":null,"
-				+ "\"quantityTransacted\":null,\"spent\":null},{\"slot\":6,\"state\":\"empty\",\"itemId\":null,"
-				+ "\"price\":null,\"totalQuantity\":null,\"quantityTransacted\":null,\"spent\":null},"
-				+ "{\"slot\":7,\"state\":\"empty\",\"itemId\":null,\"price\":null,\"totalQuantity\":null,"
-				+ "\"quantityTransacted\":null,\"spent\":null}]}}",
-			populatedFixture().toJson());
-	}
-
-	@Test
-	public void loggedOutSnapshotKeepsEveryKeyAndNullsEveryPlayerValue()
-	{
-		assertEquals(
-			"{\"schema\":3,\"source\":\"runelite\",\"instanceId\":\""
-				+ INSTANCE_ID
-				+ "\",\"seq\":42,\"emittedAt\":1770000000000,\"session\":{\"pluginActive\":true,\"gameState\":\"LOGIN_SCREEN\","
-				+ "\"loggedIn\":false,\"world\":null,\"combatLevel\":null,\"trackingStartedAt\":null},"
-				+ "\"vitals\":{\"hitpointsCurrent\":null,\"hitpointsBase\":null,\"prayerCurrent\":null,"
-				+ "\"prayerBase\":null,\"runEnergyPercent\":null,\"specialAttackPercent\":null,"
-				+ "\"weightKg\":null},\"combat\":{\"attackStyle\":null,\"activePrayers\":null,\"target\":null},"
-				+ "\"equipment\":{\"slots\":null},\"inventory\":{\"usedSlots\":null,\"freeSlots\":null,"
-				+ "\"slots\":null},\"xp\":{\"lastSkill\":null,\"lastDelta\":null,\"lastChangedAt\":null,"
-				+ "\"skills\":null},\"capabilities\":{\"skills\":\"unavailable\",\"account\":\"unavailable\","
-				+ "\"quests\":\"unavailable\",\"slayer\":\"unavailable\",\"grandExchange\":\"unavailable\"},"
-				+ "\"skills\":{\"entries\":null},\"account\":{\"type\":null,\"typeId\":null},\"quests\":{\"points\":null},"
-				+ "\"slayer\":{\"remaining\":null,\"taskCreatureId\":null},\"grandExchange\":{\"slots\":null}}",
-			loggedOutFixture().toJson());
-	}
-
 	// --- key sets and key order --------------------------------------------------------------
 
 	@Test
-	public void topLevelKeysAreExactlyTheAuthorizedSeventeenInOrder()
+	public void topLevelKeysAreExactlyTheAuthorizedOnesInOrder()
 	{
-		assertEquals(AUTHORIZED_TOP_LEVEL_KEYS, keysByDepth(populatedFixture().toJson()).get(1));
-		assertEquals(AUTHORIZED_TOP_LEVEL_KEYS, keysByDepth(loggedOutFixture().toJson()).get(1));
+		assertEquals(TOP_LEVEL_KEYS, keysByDepth(TelemetrySchema5Test.readyFixture().toJson()).get(1));
+		assertEquals(TOP_LEVEL_KEYS, keysByDepth(TelemetrySchema5Test.loggedOutFixture().toJson()).get(1));
 	}
 
 	@Test
 	public void secondLevelKeysAreExactlyTheAuthorizedOnesInOrder()
 	{
-		assertEquals(AUTHORIZED_SECOND_LEVEL_KEYS,
-			keysByDepth(populatedFixture().toJson()).get(2));
+		assertEquals(concat(SECOND_LEVEL_KEYS, ACCOUNT_REFERENCE_KEYS),
+			keysByDepth(TelemetrySchema5Test.readyFixture().toJson()).get(2));
 		assertEquals("the shape does not change when there is no player data",
-			AUTHORIZED_SECOND_LEVEL_KEYS, keysByDepth(loggedOutFixture().toJson()).get(2));
+			SECOND_LEVEL_KEYS, keysByDepth(TelemetrySchema5Test.loggedOutFixture().toJson()).get(2));
 	}
 
 	/**
 	 * The third level is the target object, then every equipment entry, every inventory entry, every
-	 * session-gain entry, every skill entry, and every offer entry, each with its own fixed key
+	 * session-gain entry, every skill entry, every offer entry, and every group's observation, each with its own fixed key
 	 * order. Written out in document order rather than as a set, because the order is the contract.
 	 */
 	@Test
 	public void thirdLevelKeysAreEveryFixedEntryInDocumentOrder()
 	{
-		assertEquals(expectedThirdLevelKeys(), keysByDepth(populatedFixture().toJson()).get(3));
+		assertEquals(expectedThirdLevelKeys(), keysByDepth(TelemetrySchema5Test.readyFixture().toJson()).get(3));
 	}
 
 	private static List<String> expectedThirdLevelKeys()
@@ -484,23 +336,28 @@ public class TelemetrySnapshotTest
 		{
 			expected.addAll(OFFER_KEYS);
 		}
+		for (int i = 0; i < TelemetrySnapshot.SCHEMA_5_GROUPS.size(); i++)
+		{
+			expected.addAll(GROUP_KEYS);
+		}
 		return expected;
 	}
 
 	@Test
-	public void aLoggedOutDocumentHasNoThirdLevelAtAll()
+	public void aLoggedOutDocumentsThirdLevelIsOnlyTheGroupsObservations()
 	{
-		Map<Integer, List<String>> keys = keysByDepth(loggedOutFixture().toJson());
-		assertEquals("only the envelope and its eleven objects", 2, keys.size());
+		Map<Integer, List<String>> keys = keysByDepth(TelemetrySchema5Test.loggedOutFixture().toJson());
+		assertEquals(3, keys.size());
+		assertEquals(TelemetrySnapshot.SCHEMA_5_GROUPS.size() * GROUP_KEYS.size(), keys.get(3).size());
 	}
 
 	@Test
 	public void documentHasNoKeysBeyondTheAuthorizedSchema()
 	{
-		Map<Integer, List<String>> keys = keysByDepth(populatedFixture().toJson());
+		Map<Integer, List<String>> keys = keysByDepth(TelemetrySchema5Test.readyFixture().toJson());
 		assertEquals("no nesting beyond three levels of objects", 3, keys.size());
 		assertEquals(
-			AUTHORIZED_TOP_LEVEL_KEYS.size() + AUTHORIZED_SECOND_LEVEL_KEYS.size()
+			TOP_LEVEL_KEYS.size() + SECOND_LEVEL_KEYS.size() + ACCOUNT_REFERENCE_KEYS.size()
 				+ expectedThirdLevelKeys().size(),
 			keys.get(1).size() + keys.get(2).size() + keys.get(3).size());
 	}
@@ -515,7 +372,7 @@ public class TelemetrySnapshotTest
 				"boots", "ring", "ammo"),
 			TelemetrySnapshot.EQUIPMENT_SLOTS);
 
-		String json = populatedFixture().toJson();
+		String json = TelemetrySchema5Test.readyFixture().toJson();
 		assertEquals(11, countOccurrences(json, "{\"slot\":\""));
 		// Offer entries open with a numbered slot too, so they are counted and subtracted rather
 		// than left to make the inventory look larger than it is.
@@ -540,7 +397,7 @@ public class TelemetrySnapshotTest
 	public void everyCapabilityAgreesWithWhetherItsGroupCarriesValues()
 	{
 		for (TelemetrySnapshot snapshot
-			: Arrays.asList(populatedFixture(), loggedOutFixture()))
+			: Arrays.asList(TelemetrySchema5Test.readyFixture(), TelemetrySchema5Test.loggedOutFixture()))
 		{
 			String json = snapshot.toJson();
 			for (String group : TelemetrySnapshot.CAPABILITY_GROUPS)
@@ -560,8 +417,8 @@ public class TelemetrySnapshotTest
 	{
 		for (String group : TelemetrySnapshot.CAPABILITY_GROUPS)
 		{
-			assertEquals(group, TelemetryCapability.SUPPORTED, populatedFixture().capability(group));
-			assertEquals(group, TelemetryCapability.UNAVAILABLE, loggedOutFixture().capability(group));
+			assertEquals(group, TelemetryCapability.SUPPORTED, TelemetrySchema5Test.readyFixture().capability(group));
+			assertEquals(group, TelemetryCapability.UNAVAILABLE, TelemetrySchema5Test.loggedOutFixture().capability(group));
 		}
 	}
 
@@ -585,7 +442,7 @@ public class TelemetrySnapshotTest
 						TelemetryCapability.SUPPORTED, snapshot.capability(group));
 				}
 			}
-			// The whole schema-2 half of the document is unaffected too.
+			// The rest of the document is unaffected too.
 			assertTrue(absent, snapshot.toJson().contains("\"loggedIn\":true"));
 		}
 	}
@@ -593,7 +450,7 @@ public class TelemetrySnapshotTest
 	/** Every group present except the named one, which is left unread. */
 	private static TelemetrySnapshot allGroupsExcept(String absent)
 	{
-		TelemetrySnapshot.Builder b = TelemetrySnapshot.builder()
+		TelemetrySnapshot.Builder b = snapshotBuilder()
 			.envelope(INSTANCE_ID, 1L, EMITTED_AT)
 			.session(true, "LOGGED_IN", true, 302, 87, EMITTED_AT)
 			.skills(absent.equals("skills") ? null : fixtureSkillStates())
@@ -629,7 +486,8 @@ public class TelemetrySnapshotTest
 	 */
 	private static boolean groupCarriesValues(String json, String group)
 	{
-		int at = json.lastIndexOf("\"" + group + "\":{");
+		// The last one before the closing keys, where "groups" has an entry by the same name.
+		int at = json.lastIndexOf("\"" + group + "\":{", json.indexOf("\"readiness\":"));
 		assertTrue("no group object for " + group, at >= 0);
 		String block = json.substring(at + group.length() + 4);
 		int depth = 1;
@@ -654,7 +512,7 @@ public class TelemetrySnapshotTest
 	@Test
 	public void anAccountModeThisBuildCannotNameStillReportsItsReading()
 	{
-		String json = TelemetrySnapshot.builder()
+		String json = snapshotBuilder()
 			.envelope(INSTANCE_ID, 1L, EMITTED_AT)
 			.session(true, "LOGGED_IN", true, 302, 87, EMITTED_AT)
 			.account(99)
@@ -671,7 +529,7 @@ public class TelemetrySnapshotTest
 	{
 		for (TelemetryAccountType type : TelemetryAccountType.values())
 		{
-			String json = TelemetrySnapshot.builder()
+			String json = snapshotBuilder()
 				.envelope(INSTANCE_ID, 1L, EMITTED_AT)
 				.session(true, "LOGGED_IN", true, 302, 87, EMITTED_AT)
 				.account(type.getTypeId())
@@ -687,7 +545,7 @@ public class TelemetrySnapshotTest
 	{
 		try
 		{
-			TelemetrySnapshot.builder()
+			snapshotBuilder()
 				.envelope(INSTANCE_ID, 1L, EMITTED_AT)
 				.session(true, "LOGGED_IN", true, 302, 87, EMITTED_AT)
 				.slayer(null, 494)
@@ -703,90 +561,41 @@ public class TelemetrySnapshotTest
 	@Test
 	public void noTaskAssignedIsASupportedAnswerRatherThanAnUnavailableOne()
 	{
-		TelemetrySnapshot snapshot = TelemetrySnapshot.builder()
+		TelemetrySnapshot snapshot = snapshotBuilder()
 			.envelope(INSTANCE_ID, 1L, EMITTED_AT)
 			.session(true, "LOGGED_IN", true, 302, 87, EMITTED_AT)
 			.slayer(0, null)
 			.build();
 		assertEquals(TelemetryCapability.SUPPORTED, snapshot.capability("slayer"));
 		assertTrue(snapshot.toJson(),
-			snapshot.toJson().contains("\"slayer\":{\"remaining\":0,\"taskCreatureId\":null}"));
+			snapshot.toJson().contains("\"slayer\":{\"remaining\":0,\"taskCreatureId\":null,"));
 	}
 
-	// --- schema 4: the slayer boss and area ------------------------------------------------------
+	// --- the slayer boss and area ------------------------------------------------------
 
 	private static TelemetrySnapshot slayerSnapshot(Integer remaining, Integer creature,
 		Integer boss, Integer area)
 	{
-		return TelemetrySnapshot.builder()
+		return snapshotBuilder()
 			.envelope(INSTANCE_ID, 1L, EMITTED_AT)
 			.session(true, "LOGGED_IN", true, 302, 87, EMITTED_AT)
 			.slayer(remaining, creature, boss, area)
 			.build();
 	}
 
-	/**
-	 * Schema 4 is schema 3 with a different version number and two keys appended to the slayer
-	 * object, and with nothing else different. Pinned for both canonical documents and for every
-	 * boss and area shape, so a key schema 4 moved, renamed, or dropped is caught here.
-	 */
-	@Test
-	public void theSchemaFourDocumentIsSchemaThreePlusTwoTrailingSlayerKeys()
-	{
-		TelemetrySnapshot[] snapshots = {
-			populatedFixture(),
-			populatedSchema4Fixture(),
-			loggedOutFixture(),
-			slayerSnapshot(0, null, null, null),
-			slayerSnapshot(42, 494, null, 7),
-			slayerSnapshot(12, TelemetrySnapshot.SLAYER_BOSS_TASK_ID, 23, null),
-			slayerSnapshot(12, TelemetrySnapshot.SLAYER_BOSS_TASK_ID, null, null),
-		};
-		for (TelemetrySnapshot snapshot : snapshots)
-		{
-			String schema3 = snapshot.toJson();
-			String schema4 = snapshot.toJson(TelemetrySnapshot.SCHEMA_4);
-			int slayer = schema3.indexOf("\"slayer\":{");
-			int slayerEnd = schema3.indexOf('}', slayer);
-			String expected = "{\"schema\":4" + schema3.substring("{\"schema\":3".length(), slayerEnd)
-				+ ",\"taskBossId\":" + valueOf(schema4, "taskBossId")
-				+ ",\"taskAreaId\":" + valueOf(schema4, "taskAreaId")
-				+ schema3.substring(slayerEnd);
-			assertEquals(expected, schema4);
-		}
-	}
-
-	/**
-	 * The schema-3 document is the same bytes whatever the boss and the area are. This is what lets
-	 * a reader that has not moved to schema 4 keep reading exactly what it read before.
-	 */
-	@Test
-	public void theSchemaThreeDocumentNeverCarriesTheBossOrTheArea()
-	{
-		TelemetrySnapshot withBoth = slayerSnapshot(12, TelemetrySnapshot.SLAYER_BOSS_TASK_ID, 23, 7);
-		TelemetrySnapshot withNeither =
-			slayerSnapshot(12, TelemetrySnapshot.SLAYER_BOSS_TASK_ID, null, null);
-		assertArrayEquals(withNeither.toJsonBytes(), withBoth.toJsonBytes());
-		assertFalse(withBoth.toJson().contains("taskBossId"));
-		assertFalse(withBoth.toJson().contains("taskAreaId"));
-		assertTrue(withBoth.toJson().contains(
-			"\"slayer\":{\"remaining\":12,\"taskCreatureId\":98},"));
-		assertTrue(withBoth.toJson().startsWith("{\"schema\":3,"));
-	}
-
 	@Test
 	public void aBossTaskCarriesItsBossAndAnAreaTaskItsArea()
 	{
 		assertTrue(slayerSnapshot(12, TelemetrySnapshot.SLAYER_BOSS_TASK_ID, 23, null)
-			.toJson(TelemetrySnapshot.SCHEMA_4).contains("\"slayer\":{\"remaining\":12,"
+			.toJson().contains("\"slayer\":{\"remaining\":12,"
 				+ "\"taskCreatureId\":98,\"taskBossId\":23,\"taskAreaId\":null},"));
 		assertTrue(slayerSnapshot(42, 494, null, 7)
-			.toJson(TelemetrySnapshot.SCHEMA_4).contains("\"slayer\":{\"remaining\":42,"
+			.toJson().contains("\"slayer\":{\"remaining\":42,"
 				+ "\"taskCreatureId\":494,\"taskBossId\":null,\"taskAreaId\":7},"));
 		// A boss of zero is carried as zero: whether an identifier names a boss is the reader's
 		// catalog's decision, and the producer does not round a reading it cannot judge to null.
 		assertTrue(slayerSnapshot(12, TelemetrySnapshot.SLAYER_BOSS_TASK_ID, 0, null)
-			.toJson(TelemetrySnapshot.SCHEMA_4).contains("\"taskBossId\":0,"));
+			.toJson().contains("\"taskBossId\":0,"));
 	}
 
 	/** Not reported is null, and a boss task with no boss reading still names its task. */
@@ -796,12 +605,12 @@ public class TelemetrySnapshotTest
 		TelemetrySnapshot snapshot =
 			slayerSnapshot(12, TelemetrySnapshot.SLAYER_BOSS_TASK_ID, null, null);
 		assertEquals(TelemetryCapability.SUPPORTED, snapshot.capability("slayer"));
-		assertTrue(snapshot.toJson(TelemetrySnapshot.SCHEMA_4).contains("\"slayer\":{\"remaining\":12,"
+		assertTrue(snapshot.toJson().contains("\"slayer\":{\"remaining\":12,"
 			+ "\"taskCreatureId\":98,\"taskBossId\":null,\"taskAreaId\":null},"));
-		assertTrue(slayerSnapshot(0, null, null, null).toJson(TelemetrySnapshot.SCHEMA_4)
+		assertTrue(slayerSnapshot(0, null, null, null).toJson()
 			.contains("\"slayer\":{\"remaining\":0,\"taskCreatureId\":null,"
 				+ "\"taskBossId\":null,\"taskAreaId\":null},"));
-		assertTrue(loggedOutFixture().toJson(TelemetrySnapshot.SCHEMA_4)
+		assertTrue(TelemetrySchema5Test.loggedOutFixture().toJson()
 			.contains("\"slayer\":{\"remaining\":null,\"taskCreatureId\":null,"
 				+ "\"taskBossId\":null,\"taskAreaId\":null},"));
 	}
@@ -834,28 +643,6 @@ public class TelemetrySnapshotTest
 			catch (IllegalArgumentException expected)
 			{
 				assertTrue(expected.getMessage(), expected.getMessage().contains("slayer"));
-			}
-		}
-	}
-
-	@Test
-	public void onlyTheDocumentedSchemasCanBeSerialized()
-	{
-		assertEquals(4, TelemetrySnapshot.SCHEMA_4);
-		assertEquals(98, TelemetrySnapshot.SLAYER_BOSS_TASK_ID);
-		assertTrue(populatedFixture().toJson(TelemetrySnapshot.SCHEMA_4).startsWith(
-			"{\"schema\":4,\"source\":\"runelite\","));
-		// Schema 5 is serialized only from its own view, which TelemetrySchema5Test pins.
-		for (int schema : new int[]{1, 2, 6})
-		{
-			try
-			{
-				populatedFixture().toJson(schema);
-				fail("schema " + schema + " is not serializable");
-			}
-			catch (IllegalArgumentException expected)
-			{
-				// expected
 			}
 		}
 	}
@@ -939,17 +726,17 @@ public class TelemetrySnapshotTest
 	@Test
 	public void anOfferPriceAppearsOnlyInsideTheGrandExchangeSlots()
 	{
-		String json = populatedFixture().toJson();
+		String json = TelemetrySchema5Test.readyFixture().toJson();
 		int offers = json.indexOf("\"grandExchange\":{");
 		assertTrue(json, offers > 0);
-		assertEquals("a price outside the offer slots is a valuation, which schema 3 refuses",
+		assertEquals("a price outside the offer slots is a valuation, which the schema refuses",
 			0, countOccurrences(json.substring(0, offers), "\"price\":"));
 		assertEquals(FIXTURE_OFFER_SLOTS, countOccurrences(json, "\"price\":"));
 	}
 
 	private static String offersOf(TelemetryGrandExchangeSlot... slots)
 	{
-		return TelemetrySnapshot.builder()
+		return snapshotBuilder()
 			.envelope(INSTANCE_ID, 1L, EMITTED_AT)
 			.session(true, "LOGGED_IN", true, 302, 87, EMITTED_AT)
 			.grandExchange(Arrays.asList(slots))
@@ -963,7 +750,7 @@ public class TelemetrySnapshotTest
 	public void forbiddenIdentitySocialBankValuationLocationAndControlFieldsAreAbsent()
 	{
 		List<String> present = new ArrayList<>();
-		for (String json : Arrays.asList(populatedFixture().toJson(), loggedOutFixture().toJson()))
+		for (String json : Arrays.asList(TelemetrySchema5Test.readyFixture().toJson(), TelemetrySchema5Test.loggedOutFixture().toJson()))
 		{
 			for (String key : FORBIDDEN_KEYS)
 			{
@@ -973,14 +760,14 @@ public class TelemetrySnapshotTest
 				}
 			}
 		}
-		assertEquals("forbidden fields present in schema 3", new ArrayList<String>(), present);
+		assertEquals("forbidden fields present", new ArrayList<String>(), present);
 	}
 
 	@Test
 	public void theOnlyPermittedTargetKindIsAnNpc()
 	{
 		assertEquals("npc", TelemetryTarget.KIND);
-		String json = populatedFixture().toJson();
+		String json = TelemetrySchema5Test.readyFixture().toJson();
 		assertTrue(json, json.contains("\"kind\":\"npc\""));
 		// The kind is a constant in the serializer, so no other value has a path into the
 		// document at all.
@@ -996,7 +783,7 @@ public class TelemetrySnapshotTest
 		// state names contain none of these, but a serializer able to emit them raw could
 		// produce a document a reader cannot parse.
 		String hostile = "a\"b\\c\nd" + (char) 1 + "e";
-		String json = TelemetrySnapshot.builder()
+		String json = snapshotBuilder()
 			.envelope(INSTANCE_ID, 0L, EMITTED_AT)
 			.session(false, hostile, false, null, null, null)
 			.build()
@@ -1055,7 +842,7 @@ public class TelemetrySnapshotTest
 		String longState = repeat('g', TelemetrySnapshot.MAX_GAME_STATE_CHARS + 10);
 		String longInstance = repeat('i', TelemetrySnapshot.MAX_INSTANCE_ID_CHARS + 10);
 
-		String json = TelemetrySnapshot.builder()
+		String json = snapshotBuilder()
 			.envelope(longInstance, 0L, EMITTED_AT)
 			.session(true, longState, true, null, null, null)
 			.combat(longStyle, Collections.singletonList(longPrayer), null)
@@ -1079,21 +866,20 @@ public class TelemetrySnapshotTest
 	@Test
 	public void theCanonicalDocumentsStayWellBelowTheSizeCeiling()
 	{
-		byte[] populated = populatedFixture().toJsonBytes();
+		byte[] populated = TelemetrySchema5Test.readyFixture().toJsonBytes();
 		assertEquals(populated.length,
-			populatedFixture().toJson().getBytes(StandardCharsets.UTF_8).length);
+			TelemetrySchema5Test.readyFixture().toJson().getBytes(StandardCharsets.UTF_8).length);
 		assertTrue("populated fixture is " + populated.length + " bytes",
-			populated.length < TelemetrySnapshotWriter.MAX_SNAPSHOT_BYTES);
-		// Schema 3 is roughly twice schema 2's populated size, almost all of it the per-skill block
-		// and the offer slots. Still a small fraction of the ceiling.
+			populated.length < ManagedExport.MAX_STATE_BYTES);
+		// Most of it is the items, the per-skill block and the offer slots. Still a small fraction of the ceiling.
 		assertTrue("populated fixture is " + populated.length + " bytes",
 			populated.length < 8_192);
-		assertTrue(loggedOutFixture().toJsonBytes().length < 2_048);
+		assertTrue(TelemetrySchema5Test.loggedOutFixture().toJsonBytes().length < 2_048);
 	}
 
 	/**
 	 * Every collection at its maximum size, every bounded string at its maximum length, and every
-	 * number at its widest. Shared with the schema-5 worst case, so both measure the same document.
+	 * number at its widest. {@link TelemetrySchema5Test} measures it against the bound.
 	 */
 	static TelemetrySnapshot.Builder widestBuilder()
 	{
@@ -1145,7 +931,7 @@ public class TelemetrySnapshotTest
 				Long.MAX_VALUE, Integer.MAX_VALUE, Integer.MAX_VALUE, Long.MAX_VALUE));
 		}
 
-		return TelemetrySnapshot.builder()
+		return snapshotBuilder()
 			.envelope(repeat('I', TelemetrySnapshot.MAX_INSTANCE_ID_CHARS), Long.MAX_VALUE,
 				9_999_999_999_999L)
 			.session(true, repeat('G', TelemetrySnapshot.MAX_GAME_STATE_CHARS), true,
@@ -1167,57 +953,23 @@ public class TelemetrySnapshotTest
 			.grandExchange(maxOffers);
 	}
 
-	/**
-	 * The measured worst case, which is what makes the existing 16,384-byte ceiling a
-	 * demonstrated bound rather than an assumption: every collection at its maximum size, every
-	 * bounded string at its maximum length, and every number at its widest.
-	 */
-	@Test
-	public void theLargestReachableDocumentFitsInsideTheExistingCeiling()
-	{
-		TelemetrySnapshot.Builder widest = widestBuilder();
-		TelemetrySnapshot largest = widest.build();
-
-		int size = largest.toJsonBytes().length;
-		assertTrue("largest reachable document measured at " + size + " bytes, ceiling is "
-			+ TelemetrySnapshotWriter.MAX_SNAPSHOT_BYTES,
-			size <= TelemetrySnapshotWriter.MAX_SNAPSHOT_BYTES);
-		// Recorded rather than merely asserted, so a future field addition that eats the
-		// remaining headroom is visible as a failure here rather than as a refused write in
-		// production.
-		assertTrue("worst case " + size + " bytes leaves less than 2 KiB of headroom",
-			TelemetrySnapshotWriter.MAX_SNAPSHOT_BYTES - size >= 2_048);
-
-		// Schema 4 adds the boss and the area. A boss rides only on the two-digit boss task, so
-		// the widest schema-4 document is whichever of the two shapes is longer, and both are
-		// measured against the same ceiling and the same headroom.
-		int widestArea = widest
-			.slayer(Integer.MAX_VALUE, Integer.MAX_VALUE, null, Integer.MAX_VALUE)
-			.build().toJsonBytes(TelemetrySnapshot.SCHEMA_4).length;
-		int widestBoss = widest
-			.slayer(Integer.MAX_VALUE, TelemetrySnapshot.SLAYER_BOSS_TASK_ID, Integer.MAX_VALUE,
-				Integer.MAX_VALUE)
-			.build().toJsonBytes(TelemetrySnapshot.SCHEMA_4).length;
-		int schema4Size = Math.max(widestArea, widestBoss);
-		assertTrue("schema-4 worst case " + schema4Size + " bytes leaves less than 2 KiB of headroom",
-			TelemetrySnapshotWriter.MAX_SNAPSHOT_BYTES - schema4Size >= 2_048);
-	}
-
 	// --- envelope and construction rules -------------------------------------------------------
 
 	@Test
 	public void schemaVersionAndSourceArePinned()
 	{
-		assertEquals(3, TelemetrySnapshot.SCHEMA);
+		assertEquals(5, TelemetrySnapshot.SCHEMA_5);
+		assertEquals(98, TelemetrySnapshot.SLAYER_BOSS_TASK_ID);
 		assertEquals("runelite", TelemetrySnapshot.SOURCE);
-		assertTrue(populatedFixture().toJson().startsWith("{\"schema\":3,\"source\":\"runelite\","));
+		assertTrue(TelemetrySchema5Test.readyFixture().toJson().startsWith(
+			"{\"schema\":5,\"source\":\"runelite\","));
 	}
 
 	@Test
 	public void instanceIdIsCarriedVerbatim()
 	{
 		String uuid = UUID.randomUUID().toString();
-		TelemetrySnapshot snapshot = TelemetrySnapshot.builder()
+		TelemetrySnapshot snapshot = snapshotBuilder()
 			.envelope(uuid, 0L, EMITTED_AT)
 			.session(false, "LOGIN_SCREEN", false, null, null, null)
 			.build();
@@ -1232,7 +984,7 @@ public class TelemetrySnapshotTest
 	{
 		try
 		{
-			TelemetrySnapshot.builder().envelope(INSTANCE_ID, -1L, EMITTED_AT)
+			snapshotBuilder().envelope(INSTANCE_ID, -1L, EMITTED_AT)
 				.session(false, "X", false, null, null, null).build();
 			fail("expected a negative sequence to be rejected");
 		}
@@ -1245,12 +997,12 @@ public class TelemetrySnapshotTest
 	@Test
 	public void sequenceAndTimestampsAreCarriedAsNumbers()
 	{
-		TelemetrySnapshot snapshot = populatedFixture();
+		TelemetrySnapshot snapshot = TelemetrySchema5Test.readyFixture();
 		assertEquals(7L, snapshot.getSeq());
 		assertEquals(EMITTED_AT, snapshot.getEmittedAt());
 		assertTrue(snapshot.isPluginActive());
 		assertTrue(snapshot.isLoggedIn());
-		assertFalse(loggedOutFixture().isLoggedIn());
+		assertFalse(TelemetrySchema5Test.loggedOutFixture().isLoggedIn());
 	}
 
 	/**
@@ -1260,7 +1012,7 @@ public class TelemetrySnapshotTest
 	@Test
 	public void experienceAndTrackingTimestampsNeverExceedTheEmittedTime()
 	{
-		TelemetrySnapshot snapshot = TelemetrySnapshot.builder()
+		TelemetrySnapshot snapshot = snapshotBuilder()
 			.envelope(INSTANCE_ID, 0L, EMITTED_AT)
 			.session(false, "LOGGED_IN", true, 302, 87, EMITTED_AT + 60_000L)
 			.xp("mining", 10, EMITTED_AT + 5_000L, Collections.singletonList(
@@ -1277,7 +1029,7 @@ public class TelemetrySnapshotTest
 	@Test
 	public void duplicateActivePrayersAreImpossibleInTheDocument()
 	{
-		String json = TelemetrySnapshot.builder()
+		String json = snapshotBuilder()
 			.envelope(INSTANCE_ID, 0L, EMITTED_AT)
 			.session(false, "LOGGED_IN", true, null, null, null)
 			.combat(null, Arrays.asList("piety", "piety", "augury", "piety"), null)
@@ -1291,7 +1043,7 @@ public class TelemetrySnapshotTest
 	{
 		try
 		{
-			TelemetrySnapshot.builder().envelope(INSTANCE_ID, 0L, EMITTED_AT)
+			snapshotBuilder().envelope(INSTANCE_ID, 0L, EMITTED_AT)
 				.session(false, "X", false, null, null, null)
 				.equipment(Collections.singletonList(TelemetryItemSlot.EMPTY)).build();
 			fail("expected a short equipment collection to be refused");
@@ -1303,7 +1055,7 @@ public class TelemetrySnapshotTest
 
 		try
 		{
-			TelemetrySnapshot.builder().envelope(INSTANCE_ID, 0L, EMITTED_AT)
+			snapshotBuilder().envelope(INSTANCE_ID, 0L, EMITTED_AT)
 				.session(false, "X", false, null, null, null)
 				.inventory(0, 28, Collections.singletonList(TelemetryItemSlot.EMPTY)).build();
 			fail("expected a short inventory collection to be refused");
@@ -1319,7 +1071,7 @@ public class TelemetrySnapshotTest
 	{
 		try
 		{
-			TelemetrySnapshot.builder().envelope(INSTANCE_ID, 0L, EMITTED_AT)
+			snapshotBuilder().envelope(INSTANCE_ID, 0L, EMITTED_AT)
 				.session(false, "X", false, null, null, null)
 				.inventory(12, 12, null).build();
 			fail("expected a used and free pair that does not sum to 28 to be refused");
@@ -1331,7 +1083,7 @@ public class TelemetrySnapshotTest
 
 		try
 		{
-			TelemetrySnapshot.builder().envelope(INSTANCE_ID, 0L, EMITTED_AT)
+			snapshotBuilder().envelope(INSTANCE_ID, 0L, EMITTED_AT)
 				.session(false, "X", false, null, null, null)
 				.inventory(12, null, null).build();
 			fail("expected a half-reported occupancy pair to be refused");
@@ -1457,7 +1209,7 @@ public class TelemetrySnapshotTest
 			equipment.add(TelemetryItemSlot.EMPTY);
 		}
 
-		String json = TelemetrySnapshot.builder()
+		String json = snapshotBuilder()
 			.envelope(INSTANCE_ID, 0L, EMITTED_AT)
 			.session(true, "LOGGED_IN", true, null, null, null)
 			.equipment(equipment)
@@ -1567,7 +1319,7 @@ public class TelemetrySnapshotTest
 		{
 			inventory.add(TelemetryItemSlot.EMPTY);
 		}
-		return TelemetrySnapshot.builder()
+		return snapshotBuilder()
 			.envelope(INSTANCE_ID, 0L, EMITTED_AT)
 			.session(true, "LOGGED_IN", true, null, null, null)
 			.combat(null, Collections.<String>emptyList(),
